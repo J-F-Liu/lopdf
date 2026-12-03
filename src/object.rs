@@ -945,10 +945,11 @@ impl Stream {
     fn decode_filters(&self, limit: Option<usize>) -> Result<Vec<u8>> {
         let decode_params = self.dict.get(b"DecodeParms").ok();
         let filters = match self.filters() {
-            Ok(f) => f,
-            // No /Filter key means the stream is uncompressed. The raw content is
-            // already in memory, but still honor the caller's limit.
-            Err(_) => {
+            Ok(filters) if !filters.is_empty() => filters,
+            // No /Filter key, or an empty /Filter array, means the stream is
+            // uncompressed. The raw content is already in memory, but still
+            // honor the caller's limit.
+            _ => {
                 reject_over_limit(self.content.len(), limit)?;
                 return Ok(self.content.clone());
             }
@@ -1663,6 +1664,31 @@ mod test {
             Err(Error::Decompress(DecompressError::MemoryLimitExceeded { limit: 512 }))
         ));
         assert!(stream.decompressed_content_with_limit(4096).is_ok());
+    }
+
+    #[test]
+    fn test_empty_filter_array_returns_raw_content() {
+        use crate::Dictionary;
+
+        // `/Filter []` names no filters. Like a missing /Filter, decompression
+        // returns the raw bytes and still rejects a buffer past the caller's limit.
+        let content = b"<?xpacket begin='id'?>raw metadata".to_vec();
+        let mut dict = Dictionary::new();
+        dict.set("Length", content.len() as i64);
+        dict.set("Filter", Vec::<Object>::new());
+        let stream = Stream::new(dict, content.clone());
+
+        assert_eq!(stream.decompressed_content().expect("empty filter"), content);
+        assert!(matches!(
+            stream.decompressed_content_with_limit(content.len() - 1),
+            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { limit })) if limit == content.len() - 1
+        ));
+        assert_eq!(
+            stream
+                .decompressed_content_with_limit(content.len())
+                .expect("limit equal to content length"),
+            content
+        );
     }
 
     #[test]
