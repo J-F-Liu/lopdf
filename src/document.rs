@@ -1123,9 +1123,16 @@ impl Iterator for PageTreeIter<'_> {
                     1
                 }
             })
-            .sum();
+            .fold(0usize, usize::saturating_add)
+            // A `/Count` is the file's own claim, and a collection reserves room
+            // for the lower bound: a claim of 2^58 pages aborts on that
+            // allocation. The walk yields at most `iter_limit` kids, so the
+            // claim is clamped to that.
+            .min(self.iter_limit);
 
-        (nb_pages, Some(nb_pages))
+        // The claim may be wrong either way, so it is only the lower bound. Each
+        // kid yielded spends one `iter_limit`, so that is the most still to come.
+        (nb_pages, Some(self.iter_limit))
     }
 }
 
