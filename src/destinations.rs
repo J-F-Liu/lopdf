@@ -42,15 +42,16 @@ impl Document {
         if depth >= crate::reader::MAX_NESTING_DEPTH {
             return Err(crate::Error::RecursionLimit);
         }
-        if let Ok(kids) = tree.get_deref(b"Kids", self) {
-            for kid in kids.as_array()? {
+        // A /Kids or /Names that isn't an array is skipped, so the rest of the tree is still read.
+        if let Ok(kids) = tree.get_deref(b"Kids", self).and_then(Object::as_array) {
+            for kid in kids {
                 if let Ok(kid) = kid.as_reference().and_then(move |id| self.get_dictionary(id)) {
                     self.get_named_destinations_impl(kid, named_destinations, depth + 1)?;
                 }
             }
         }
-        if let Ok(names) = tree.get_deref(b"Names", self) {
-            for [key, val] in names.as_array()?.as_chunks::<2>().0 {
+        if let Ok(names) = tree.get_deref(b"Names", self).and_then(Object::as_array) {
+            for [key, val] in names.as_chunks::<2>().0 {
                 // Skip entries that aren't a string key with a usable destination.
                 let Ok(name) = key.as_str() else {
                     continue;
