@@ -403,6 +403,11 @@ pub const MAX_BRACKET: usize = 100;
 
 pub const MAX_NESTING_DEPTH: usize = 100;
 
+/// Objects [`Reader::get_object`] may be resolving at once, one inside another. Small enough
+/// that this many objects, each holding a dictionary nested [`MAX_NESTING_DEPTH`] deep, still
+/// fit a 2 MiB stack in a debug build.
+const MAX_RESOLUTION_DEPTH: usize = 16;
+
 /// Cap on reconstructed cross-reference entries, bounding memory on hostile inputs.
 const MAX_RECONSTRUCTED_OBJECTS: usize = 1_000_000;
 
@@ -1285,20 +1290,25 @@ impl<'a> Reader<'a> {
     /// changes nothing but the cost. The lock is not held while decoding: two
     /// threads may decode the same container, and both get the same result.
     ///
-    /// A reference cycle is the one failure that is not cached: it depends on
-    /// the caller's resolution path in `already_seen`, not on the container,
-    /// and a caller coming by another path may read the same container fine.
+    /// A reference cycle, the depth limit, or a container whose indirect `/Length`
+    /// did not resolve is not cached: each depends on the caller's resolution path
+    /// in `already_seen`, not on the container, and a caller coming by another path
+    /// may read the same container fine. A container whose `/Length` is missing or
+    /// direct reads the same on every path, so it is cached.
     fn object_stream(&self, container: u32, already_seen: &mut HashSet<ObjectId>) -> Result<Arc<ObjectStream>> {
         if let Some(cached) = self.object_streams.lock().unwrap().get(&container) {
             return cached
                 .clone()
                 .ok_or_else(|| Error::InvalidObjectStream(format!("object stream {container} 0 R failed to decode")));
         }
-        let decoded = self
-            .get_object((container, 0), already_seen)
+        let object = self.get_object((container, 0), already_seen);
+        // An indirect length refused on the caller's path leaves the stream with its start position.
+        let without_length = matches!(&object, Ok(Object::Stream(stream))
+            if stream.start_position.is_some() && matches!(stream.dict.get(b"Length"), Ok(Object::Reference(_))));
+        let decoded = object
             .and_then(|object| ObjectStream::new_with_limit(object.as_stream()?, self.max_decompressed_size))
             .map(Arc::new);
-        if !matches!(decoded, Err(Error::ReferenceCycle(_))) {
+        if !without_length && !matches!(decoded, Err(Error::ReferenceCycle(_) | Error::ReferenceLimit)) {
             self.object_streams
                 .lock()
                 .unwrap()
@@ -1311,6 +1321,17 @@ impl<'a> Reader<'a> {
         if already_seen.contains(&id) {
             warn!("reference cycle detected resolving object {} {}", id.0, id.1);
             return Err(Error::ReferenceCycle(id));
+        }
+        // `already_seen` is the resolution path here. Each hop of an indirect
+        // `/Length`, or of an object stream's container, resolves one call
+        // deeper, so a chain of them in a file of a few kilobytes overflows the
+        // stack. A well-formed file takes a few hops.
+        if already_seen.len() >= MAX_RESOLUTION_DEPTH {
+            warn!(
+                "reference chain deeper than {MAX_RESOLUTION_DEPTH} resolving object {} {}",
+                id.0, id.1
+            );
+            return Err(Error::ReferenceLimit);
         }
         already_seen.insert(id);
 
