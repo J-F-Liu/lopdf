@@ -1125,6 +1125,36 @@ mod tests {
         assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Jello");
     }
 
+    /// A font dictionary without `/Type` (as some form producers write them) is still read
+    /// as a font, while a dictionary that names another type is not.
+    #[test]
+    fn extract_text_reads_a_font_dictionary_without_type() {
+        let mut doc = doc_with_simple_font(b"Hello", None);
+        let font_id = doc
+            .objects
+            .iter()
+            .find(|(_, obj)| obj.as_dict().map(|d| d.has_type(b"Font")).unwrap_or(false))
+            .map(|(id, _)| *id)
+            .expect("font object exists");
+        let font = doc
+            .get_object_mut(font_id)
+            .and_then(crate::Object::as_dict_mut)
+            .unwrap();
+        font.remove(b"Type");
+
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hello");
+
+        doc.get_object_mut(font_id)
+            .and_then(crate::Object::as_dict_mut)
+            .unwrap()
+            .set("Type", "XObject");
+        let font = doc.get_object(font_id).and_then(crate::Object::as_dict).unwrap();
+        assert!(matches!(
+            font.get_font_encoding(&doc),
+            Err(crate::Error::DictType { expected: "Font", .. })
+        ));
+    }
+
     /// A ToUnicode CMap with one codespace range and the given `bfchar` lines.
     fn to_unicode_cmap(codespace: &str, bfchar: &[&str]) -> Vec<u8> {
         format!(

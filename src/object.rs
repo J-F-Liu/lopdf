@@ -418,7 +418,10 @@ impl Dictionary {
     }
 
     fn get_font_encoding_inner<'a>(&'a self, doc: &'a Document, limit: Option<usize>) -> Result<Encoding<'a>> {
-        if !self.has_type(b"Font") {
+        // `/Type /Font` is required (ISO 32000-1, 9.6.2), but some producers leave it out
+        // of the fonts in a page's `/Font` resources. Reject only a dictionary that names
+        // another type.
+        if self.get(b"Type").is_ok() && !self.has_type(b"Font") {
             return Err(Error::DictType {
                 expected: "Font",
                 found: String::from_utf8_lossy(self.get_type().unwrap_or(b"None")).to_string(),
