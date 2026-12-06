@@ -26,13 +26,12 @@ pub(crate) fn parse(stream_content: ParserInput) -> Result<Vec<CMapSection>, CMa
     Ok(result.1)
 }
 
+// Everything after `endcmap` only registers the CMap resource and closes the
+// dictionaries (`CMapName currentdict /CMap defineresource pop end end`); it carries no
+// mappings, so it is not parsed. Producers write it in different ways, and a CMap whose
+// mappings parsed should not be thrown away because of it.
 fn cmap_stream(input: ParserInput) -> NomResult<Vec<CMapSection>> {
-    delimited(
-        cidinit_procset,
-        cmap_resource_dictionary,
-        (tag(&b"end"[..]), multispace0),
-    )
-    .parse(input)
+    preceded(cidinit_procset, cmap_resource_dictionary).parse(input)
 }
 
 fn space0(input: ParserInput) -> NomResult<()> {
@@ -83,25 +82,11 @@ fn cmap_resource_dictionary(input: ParserInput) -> NomResult<Vec<CMapSection>> {
         tag(&b"begin"[..]),
         multispace1,
     );
-    let end_parser = (tag(&b"end"[..]), multispace1);
-    delimited(begin_parser, cmap_data, end_parser).parse(input)
+    preceded(begin_parser, cmap_data).parse(input)
 }
 
 fn cmap_data(input: ParserInput) -> NomResult<Vec<CMapSection>> {
-    let cmap_end = (
-        tag(&b"endcmap"[..]),
-        multispace1,
-        tag(&b"CMapName"[..]),
-        space1,
-        tag(&b"currentdict"[..]),
-        space0,
-        tag(&b"/CMap"[..]),
-        space1,
-        tag(&b"defineresource"[..]),
-        space1,
-        tag(&b"pop"[..]),
-        multispace1,
-    );
+    let cmap_end = tag(&b"endcmap"[..]);
     delimited(
         (tag(&b"begincmap"[..]), multispace1),
         preceded(cmap_metadata, cmap_codespace_and_mappings),
@@ -474,6 +459,44 @@ end def
     fn parse_cid_system_info_without_space_before_def() {
         let data = b"/CIDSystemInfo << /Registry(Adobe) /Ordering(UCS) /Supplement 0>>def\n";
         assert!(cid_system_info(test_span(data)).is_ok())
+    }
+
+    #[test]
+    fn parse_cmap_whatever_follows_endcmap() {
+        // LibreOffice wrote `define resource` (two words) in this postamble; other
+        // producers end the stream right after `endcmap` or leave out the closing `end`s.
+        let body = b"/CIDInit/ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo<<
+/Registry (Adobe)
+/Ordering (UCS)
+/Supplement 0
+>> def
+/CMapName/Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<01> <0041>
+endbfchar
+endcmap";
+        for postamble in [
+            &b"\nCMapName currentdict /CMap define resource pop\nend\nend\n"[..],
+            b"\nCMapName currentdict /CMap defineresource pop\nend\nend\n",
+            b"\nCMapName currentdict /CMap defineresource pop\n",
+            b"\n",
+            b"",
+        ] {
+            let data = [&body[..], postamble].concat();
+            let (_, sections) = cmap_stream(test_span(&data)).unwrap();
+            assert!(
+                sections.contains(&CMapSection::BfChar(vec![((0x01, 1), vec![0x0041])])),
+                "{}",
+                String::from_utf8_lossy(postamble)
+            );
+        }
     }
 
     #[test]
