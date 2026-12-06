@@ -382,7 +382,13 @@ fn collect_text(text: &mut String, encoding: &Encoding, operands: &[Object]) -> 
                 collect_text(text, encoding, arr)?;
                 text.push(' ');
             }
+            // A TJ adjustment is a number in thousandths of text space, written as an
+            // integer or a real (ISO 32000-1, 9.4.3); a large negative one moves the next
+            // glyph right far enough to read as a word break.
             Object::Integer(i) if *i < -100 => {
+                text.push(' ');
+            }
+            Object::Real(r) if *r < -100.0 => {
                 text.push(' ');
             }
             _ => {}
@@ -1064,6 +1070,33 @@ mod tests {
             between.contains('\n'),
             "T* did not insert a line break between Tj strings: between={between:?}"
         );
+    }
+
+    /// A TJ word gap written as a real number breaks words like an integer one does.
+    #[test]
+    fn extract_text_reads_real_tj_adjustments_as_word_breaks() {
+        use crate::Object;
+        use crate::content::Operation;
+        use crate::creator::tests::create_document_with_operations;
+
+        let doc = create_document_with_operations(vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![100.into(), 700.into()]),
+            Operation::new(
+                "TJ",
+                vec![Object::Array(vec![
+                    Object::string_literal("Hello"),
+                    Object::Real(-250.5),
+                    Object::string_literal("World"),
+                    Object::Real(-12.5),
+                    Object::string_literal("s"),
+                ])],
+            ),
+            Operation::new("ET", vec![]),
+        ]);
+
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hello Worlds");
     }
 
     /// A ToUnicode CMap with one codespace range and the given `bfchar` lines.
