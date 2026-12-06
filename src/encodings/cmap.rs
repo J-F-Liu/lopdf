@@ -145,41 +145,7 @@ impl ToUnicodeCMap {
             let code_len = (code_len_idx + 1) as u8;
             for (range, target) in ranges.iter() {
                 for src_code in range.clone() {
-                    let unicode_sequence: Option<Vec<u16>> = match target {
-                        BfRangeTarget::UTF16CodePoint { offset } => {
-                            Some(vec![u32::wrapping_add(src_code, *offset) as u16])
-                        }
-                        BfRangeTarget::HexString(hex_str_vec) => {
-                            // If the hex_str_vec itself is the target for a single src_code in a bfchar-like mapping
-                            // or if it's a base for a bfrange where only the last element increments.
-                            if src_code == *range.start() {
-                                // Simplified: assume direct mapping for start of range
-                                Some(hex_str_vec.clone())
-                            } else if hex_str_vec.len() == 1 {
-                                // For ranges like <01> <05> <0041>
-                                Some(vec![hex_str_vec[0].wrapping_add((src_code - range.start()) as u16)])
-                            } else if !hex_str_vec.is_empty() {
-                                // For ranges like <01> <05> [<0041> <0042> ...]
-                                let mut current_hex_str = hex_str_vec.clone();
-                                if let Some(last_val) = current_hex_str.last_mut() {
-                                    *last_val = last_val.wrapping_add((src_code - range.start()) as u16);
-                                    Some(current_hex_str)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        BfRangeTarget::ArrayOfHexStrings(array_of_hex_str) => {
-                            let index = (src_code - range.start()) as usize;
-                            if index < array_of_hex_str.len() {
-                                Some(array_of_hex_str[index].clone())
-                            } else {
-                                None
-                            }
-                        }
-                    };
+                    let unicode_sequence = Self::target_unicode(range, target, src_code);
 
                     if let Some(uni_seq) = unicode_sequence
                         && !uni_seq.is_empty()
@@ -228,28 +194,30 @@ impl ToUnicodeCMap {
             error!("Code lenght should be between l and 4 bytes, got {code_len}");
             return None;
         }
-        use BfRangeTarget::*;
 
         let bf_ranges_map = &self.bf_ranges[(code_len - 1) as usize];
 
-        bf_ranges_map.get_key_value(&code).map(|(range, value)| match value {
-            HexString(vec) => {
-                let mut ret_vec = vec.clone();
-                if let Some(last) = ret_vec.last_mut() {
-                    *last = last.wrapping_add((code - range.start()) as u16);
-                }
-                ret_vec
-            }
-            UTF16CodePoint { offset } => vec![u32::wrapping_add(code, *offset) as u16],
-            ArrayOfHexStrings(vec_of_strings) => {
-                let idx = (code - range.start()) as usize;
-                if idx < vec_of_strings.len() {
-                    vec_of_strings[idx].clone()
-                } else {
-                    vec![ToUnicodeCMap::REPLACEMENT_CHAR]
-                }
-            }
+        bf_ranges_map.get_key_value(&code).map(|(range, value)| {
+            Self::target_unicode(range, value, code).unwrap_or_else(|| vec![ToUnicodeCMap::REPLACEMENT_CHAR])
         })
+    }
+
+    /// The Unicode value of `code` in a stored range. `None` for a code past the end of an
+    /// [`BfRangeTarget::ArrayOfHexStrings`].
+    fn target_unicode(
+        range: &std::ops::RangeInclusive<SourceCode>, target: &BfRangeTarget, code: SourceCode,
+    ) -> Option<Vec<u16>> {
+        match target {
+            BfRangeTarget::HexString(units) => {
+                let mut units = units.clone();
+                if let Some(last) = units.last_mut() {
+                    *last = last.wrapping_add(code as u16);
+                }
+                Some(units)
+            }
+            BfRangeTarget::UTF16CodePoint { offset } => Some(vec![u32::wrapping_add(code, *offset) as u16]),
+            BfRangeTarget::ArrayOfHexStrings(strings) => strings.get((code - range.start()) as usize).cloned(),
+        }
     }
 
     pub fn get_or_replacement_char(&self, code: SourceCode, code_len: CodeLen) -> Vec<u16> {
@@ -257,11 +225,42 @@ impl ToUnicodeCMap {
             .unwrap_or(vec![ToUnicodeCMap::REPLACEMENT_CHAR])
     }
 
+    /// Maps the codes `src_code_lo..=src_code_hi` to `target`, read as in a `bfrange`.
+    ///
+    /// The range map merges neighbouring ranges whose stored values are equal, so every
+    /// target is stored so that equal values mean the same mapping. Like
+    /// [`BfRangeTarget::UTF16CodePoint`], a [`BfRangeTarget::HexString`] keeps its last unit
+    /// minus the first code, so two neighbouring codes that map to the same string (two
+    /// glyphs of one ligature) stay two ranges instead of becoming one range whose second
+    /// code reads the string incremented. An [`BfRangeTarget::ArrayOfHexStrings`] is stored
+    /// one code per entry for the same reason; codes past its end map to U+FFFD as before.
     pub fn put(&mut self, src_code_lo: SourceCode, src_code_hi: SourceCode, code_len: CodeLen, target: BfRangeTarget) {
         if code_len > 4 || code_len == 0 {
             error!("Code lenght should be between l and 4 bytes, got {code_len}, ignoring");
             return;
         }
+        let target = match target {
+            BfRangeTarget::HexString(mut units) => {
+                if let Some(last) = units.last_mut() {
+                    *last = last.wrapping_sub(src_code_lo as u16);
+                }
+                BfRangeTarget::HexString(units)
+            }
+            BfRangeTarget::ArrayOfHexStrings(strings) => {
+                let mut code = src_code_lo;
+                for dst in strings {
+                    self.put_char(code, code_len, dst);
+                    if code == src_code_hi {
+                        return;
+                    }
+                    code += 1;
+                }
+                self.bf_ranges[(code_len - 1) as usize]
+                    .insert(code..=src_code_hi, BfRangeTarget::ArrayOfHexStrings(Vec::new()));
+                return;
+            }
+            target @ BfRangeTarget::UTF16CodePoint { .. } => target,
+        };
         self.bf_ranges[(code_len - 1) as usize].insert(src_code_lo..=src_code_hi, target)
     }
 
@@ -290,7 +289,9 @@ impl ToUnicodeCMap {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum BfRangeTarget {
-    // UTF16-BE encoding is used
+    // UTF16-BE encoding is used. As stored in `bf_ranges`, the last unit is the value
+    // for code 0 (the value for the range's first code minus that code), so that code
+    // `c` maps to the string with `c` added to its last unit
     HexString(Vec<u16>),
     // don't store the actual codepoint but rather an offset to the src_code_lo
     // so that consecutive ranges can be mapped to the same value in the range map
@@ -389,6 +390,54 @@ mod tests {
         assert_eq!(cmap.get(0x12, 2), Some(vec![ToUnicodeCMap::REPLACEMENT_CHAR]));
         assert_eq!(cmap.get(0x13, 2), Some(vec![ToUnicodeCMap::REPLACEMENT_CHAR]));
         assert_eq!(cmap.get(0x14, 2), Some(vec![ToUnicodeCMap::REPLACEMENT_CHAR]));
+    }
+
+    fn cmap_from(body: &str) -> ToUnicodeCMap {
+        let data = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+             1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+             {body}\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+        );
+        ToUnicodeCMap::parse(data.into_bytes()).unwrap()
+    }
+
+    // #663: two glyphs of one ligature (`f_f` and `f_f.short`) get neighbouring codes that
+    // map to the same two-unit string. The range map merged the two bfchar entries into
+    // one range, and the second code was read as the string incremented ("fg").
+    #[test]
+    fn neighbouring_bfchar_codes_with_the_same_string_keep_it() {
+        let cmap = cmap_from("3 beginbfchar\n<0001> <00660066>\n<0002> <00660066>\n<0003> <0062>\nendbfchar");
+
+        assert_eq!(cmap.get(0x0001, 2), Some(vec![0x66, 0x66]));
+        assert_eq!(cmap.get(0x0002, 2), Some(vec![0x66, 0x66]));
+        assert_eq!(cmap.get(0x0003, 2), Some(vec![0x62]));
+        let reverse = cmap.get_source_codes_for_unicode(&[0x66, 0x66]).unwrap();
+        assert_eq!(reverse.iter().map(|e| e.source_code).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn neighbouring_bfranges_with_the_same_start_string_stay_apart() {
+        let cmap = cmap_from("2 beginbfrange\n<0001> <0002> <00660066>\n<0003> <0003> <00660066>\nendbfrange");
+
+        assert_eq!(cmap.get(0x0001, 2), Some(vec![0x66, 0x66]));
+        assert_eq!(cmap.get(0x0002, 2), Some(vec![0x66, 0x67]));
+        assert_eq!(cmap.get(0x0003, 2), Some(vec![0x66, 0x66]));
+    }
+
+    #[test]
+    fn neighbouring_bfranges_that_continue_one_sequence_still_read_as_one() {
+        let cmap = cmap_from("2 beginbfrange\n<0001> <0002> <00660066>\n<0003> <0003> <00660068>\nendbfrange");
+
+        assert_eq!(cmap.get(0x0003, 2), Some(vec![0x66, 0x68]));
+    }
+
+    #[test]
+    fn neighbouring_bfrange_arrays_with_the_same_strings_keep_them() {
+        let cmap = cmap_from("2 beginbfrange\n<0001> <0001> [<00660066>]\n<0002> <0002> [<00660066>]\nendbfrange");
+
+        assert_eq!(cmap.get(0x0001, 2), Some(vec![0x66, 0x66]));
+        assert_eq!(cmap.get(0x0002, 2), Some(vec![0x66, 0x66]));
     }
 
     #[test]
