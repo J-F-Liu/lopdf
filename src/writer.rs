@@ -679,28 +679,28 @@ impl Writer {
             // keeps the string literal.
             StringFormat::Literal => {
                 let octal = |byte: u8| style.ascii && !is_ascii_text(byte);
-                let mut escape_indice = Vec::new();
+                let mut escape = vec![false; text.len()];
                 let mut parentheses = Vec::new();
                 for (index, &byte) in text.iter().enumerate() {
                     match byte {
                         b'(' => parentheses.push(index),
                         b')' => {
-                            if !parentheses.is_empty() {
-                                parentheses.pop();
-                            } else {
-                                escape_indice.push(index);
+                            if parentheses.pop().is_none() {
+                                escape[index] = true;
                             }
                         }
-                        b'\\' | b'\r' => escape_indice.push(index),
+                        b'\\' | b'\r' => escape[index] = true,
                         _ => continue,
                     }
                 }
-                escape_indice.append(&mut parentheses);
+                for index in parentheses {
+                    escape[index] = true;
+                }
 
                 file.write_all(b"(")?;
-                if !escape_indice.is_empty() || text.iter().any(|&byte| octal(byte)) {
+                if escape.contains(&true) || text.iter().any(|&byte| octal(byte)) {
                     for (index, &byte) in text.iter().enumerate() {
-                        if escape_indice.contains(&index) {
+                        if escape[index] {
                             file.write_all(b"\\")?;
                             file.write_all(&[if byte == b'\r' { b'r' } else { byte }])?;
                         } else if octal(byte) {

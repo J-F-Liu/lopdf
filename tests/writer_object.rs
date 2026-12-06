@@ -77,3 +77,18 @@ fn matches_document_save_bytes() {
 
     assert_eq!(&saved[start..end], write(&object).as_slice());
 }
+
+#[test]
+fn escapes_long_literal_strings_in_linear_time() {
+    // This took minutes when the indices to escape were kept in a list and searched for each byte.
+    let n = 100_000;
+    let mut text = vec![b'\\'; n];
+    text.extend(vec![b')'; n]);
+    text.extend(vec![b'('; n]);
+    let mut expected = b"(".to_vec();
+    expected.extend(b"\\\\".repeat(n));
+    expected.extend(b"\\)".repeat(n));
+    expected.extend(b"\\(".repeat(n));
+    expected.extend(b")");
+    assert_eq!(write(&Object::String(text, StringFormat::Literal)), expected);
+}
