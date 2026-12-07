@@ -582,6 +582,16 @@ impl Dictionary {
                 let stream = self.get_deref(b"ToUnicode", doc)?.as_stream()?;
                 self.get_to_unicode_encoding(stream, limit)
             }
+            // A simple font can only name one of the encodings above (ISO 32000-1, Table 111);
+            // any other name is not a CMap and has no decoder, so read the codes with
+            // StandardEncoding as for a font without `/Encoding`.
+            name if self.is_simple_font() => {
+                log::warn!(
+                    "Unknown encoding /{} for a simple font, using StandardEncoding",
+                    String::from_utf8_lossy(name)
+                );
+                Ok(Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING))
+            }
             name => Ok(Encoding::SimpleEncoding(name)),
         }
     }

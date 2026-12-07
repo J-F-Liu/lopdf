@@ -1099,6 +1099,32 @@ mod tests {
         assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hello Worlds");
     }
 
+    /// A simple font whose `/Encoding` (or `/BaseEncoding`) names no known encoding, such as
+    /// `/NULL` in pdf.js's `bug859204.pdf`, is read with StandardEncoding instead of failing.
+    #[test]
+    fn extract_text_reads_a_simple_font_with_an_unknown_encoding_name() {
+        use crate::{Dictionary, Object};
+
+        let mut doc = doc_with_simple_font(b"Hello", None);
+        let font_id = doc
+            .objects
+            .iter()
+            .find(|(_, obj)| obj.as_dict().map(|d| d.has_type(b"Font")).unwrap_or(false))
+            .map(|(id, _)| *id)
+            .expect("font object exists");
+        let font = doc.get_object_mut(font_id).and_then(Object::as_dict_mut).unwrap();
+        font.set("Subtype", "Type1");
+        font.set("Encoding", "NULL");
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hello");
+
+        let mut encoding = Dictionary::new();
+        encoding.set("BaseEncoding", "NULL");
+        encoding.set("Differences", vec![72.into(), Object::Name(b"J".to_vec())]);
+        let font = doc.get_object_mut(font_id).and_then(Object::as_dict_mut).unwrap();
+        font.set("Encoding", encoding);
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Jello");
+    }
+
     /// A ToUnicode CMap with one codespace range and the given `bfchar` lines.
     fn to_unicode_cmap(codespace: &str, bfchar: &[&str]) -> Vec<u8> {
         format!(
