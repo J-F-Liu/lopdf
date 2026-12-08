@@ -6,6 +6,7 @@ use std::convert::TryInto;
 use std::fs::File;
 #[cfg(not(feature = "async"))]
 use std::io::Read;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -344,9 +345,11 @@ pub struct Reader<'a> {
     pub buffer: &'a [u8],
     pub document: Document,
     pub encryption_state: Option<EncryptionState>,
-    pub raw_objects: BTreeMap<ObjectId, Vec<u8>>, // Store raw bytes for encrypted objects
-    pub password: Option<String>,                 // Password for encrypted PDFs
-    pub strict: bool,                             // Reject non-conforming PDFs when true
+    /// No longer filled: encrypted objects are now parsed in place from `buffer` instead of from
+    /// copies. Kept so code that names the field still builds.
+    pub raw_objects: BTreeMap<ObjectId, Vec<u8>>,
+    pub password: Option<String>, // Password for encrypted PDFs
+    pub strict: bool,             // Reject non-conforming PDFs when true
     /// Maximum decompressed size, in bytes, allowed for any single stream
     /// (object streams and cross-reference streams) decoded during loading.
     /// Defaults to [`crate::DEFAULT_MAX_DECOMPRESSED_SIZE`]; `None` applies no
@@ -360,6 +363,10 @@ pub struct Reader<'a> {
     /// object-boundary lookups can binary-search the successor offset instead
     /// of scanning all xref entries on each call.
     normal_offsets: Vec<usize>,
+    /// Byte range of each encrypted object in `buffer`, from its header to the end of its
+    /// `endobj`. Recorded before decryption is set up, as ranges rather than copies, so a
+    /// crafted table cannot make loading hold many copies of the same bytes.
+    raw_ranges: BTreeMap<ObjectId, Range<usize>>,
     /// Objects whose free entry in the final cross-reference table comes from a section whose
     /// `/XRefStm` could not be read. Such an entry may be a placeholder for an object in an object
     /// stream, so it does not keep that object out of its object stream.
@@ -541,6 +548,7 @@ impl<'a> Reader<'a> {
             max_decompressed_size: options.max_decompressed_size,
             force_reconstruct: options.force_reconstruct,
             normal_offsets: Vec::new(),
+            raw_ranges: BTreeMap::new(),
             free_without_xref_stream: BTreeSet::new(),
             object_streams: Mutex::default(),
             #[cfg(all(test, feature = "rayon"))]
@@ -898,12 +906,15 @@ impl<'a> Reader<'a> {
             .collect();
 
         let mut object_streams = Vec::new();
+        // Find every `endobj` once, so locating the end of each object is a binary search instead
+        // of a scan that can run to the end of the file for every entry.
+        let endobjs = find_all(self.buffer, b"endobj");
 
         for (obj_num, entry) in entries {
             match entry {
                 XrefEntry::Normal { offset, .. } => {
-                    if let Ok((obj_id, raw_bytes)) = self.extract_raw_object(offset as usize) {
-                        self.raw_objects.insert(obj_id, raw_bytes);
+                    if let Ok((obj_id, range)) = self.raw_object_range(offset as usize, &endobjs) {
+                        self.raw_ranges.insert(obj_id, range);
                     }
                 }
                 XrefEntry::Compressed { container, index } => {
@@ -930,18 +941,15 @@ impl<'a> Reader<'a> {
                 .ok()
                 .and_then(|o| o.as_reference().ok());
 
-            // Each raw copy is parsed once, so release it as soon as it has been parsed instead of
-            // holding a second copy of every object until loading ends.
-            let raw_objects = std::mem::take(&mut self.raw_objects);
-            for (obj_id, raw_bytes) in raw_objects {
+            let raw_ranges = std::mem::take(&mut self.raw_ranges);
+            for (obj_id, range) in raw_ranges {
                 if let Some(enc_ref) = encrypt_ref
                     && obj_id == enc_ref
                 {
                     continue;
                 }
 
-                if let Ok((id, mut obj)) = self.parse_raw_object(&raw_bytes) {
-                    drop(raw_bytes);
+                if let Ok((id, mut obj)) = self.parse_raw_object(&self.buffer[range]) {
                     // Keep the partial object, but do not drop the error silently.
                     if let Err(error) = encryption::decrypt_object(state, obj_id, &mut obj) {
                         log::warn!("object {obj_id:?} could not be fully decrypted: {error}");
@@ -1363,12 +1371,12 @@ impl<'a> Reader<'a> {
 
     fn parse_encryption_dictionary(&mut self) -> Result<()> {
         if let Ok(encrypt_ref) = self.document.trailer.get(b"Encrypt").and_then(|o| o.as_reference()) {
-            if self.raw_objects.is_empty() {
+            if self.raw_ranges.is_empty() {
                 let offset = self.get_offset(encrypt_ref)?;
                 let (_, encrypt_obj) = self.read_object(offset as usize, Some(encrypt_ref), &mut HashSet::new())?;
                 self.document.objects.insert(encrypt_ref, encrypt_obj);
-            } else if let Some(raw_bytes) = self.raw_objects.get(&encrypt_ref)
-                && let Ok((_, obj)) = self.parse_raw_object(raw_bytes)
+            } else if let Some(range) = self.raw_ranges.get(&encrypt_ref)
+                && let Ok((_, obj)) = self.parse_raw_object(&self.buffer[range.clone()])
             {
                 self.document.objects.insert(encrypt_ref, obj);
             }
@@ -1417,7 +1425,10 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn extract_raw_object(&mut self, offset: usize) -> Result<(ObjectId, Vec<u8>)> {
+    /// Locate the object whose header is at `offset`: its id and the byte range from the header
+    /// to the end of the first `endobj` after it. `endobjs` holds the sorted start of every
+    /// `endobj` in `buffer`.
+    fn raw_object_range(&self, offset: usize, endobjs: &[usize]) -> Result<(ObjectId, Range<usize>)> {
         if offset > self.buffer.len() {
             return Err(Error::InvalidOffset(offset));
         }
@@ -1441,20 +1452,19 @@ impl<'a> Reader<'a> {
         }
         let body_start = pos + 3;
 
-        // Find "endobj"
-        let end_pos = find_from(slice, body_start, b"endobj").map_or(0, |end| end + b"endobj".len());
+        // Find the first "endobj" after the header.
+        let body_start = offset + body_start;
+        let next = endobjs.partition_point(|&start| start < body_start);
 
         // A truncated file may lack the keyword. Returning the rest of the buffer
         // would claim the object runs to the end of the file, so reject it and let
         // the caller decide how much of the damage to tolerate.
-        if end_pos == 0 {
+        let Some(&end) = endobjs.get(next) else {
             return Err(Error::Parse(ParseError::InvalidXref));
-        }
+        };
 
-        // Extract raw object bytes (including header and trailer)
-        let raw_bytes = slice[0..end_pos].to_vec();
-
-        Ok(((obj_num, obj_gen), raw_bytes))
+        // The object's bytes, including header and trailer.
+        Ok(((obj_num, obj_gen), offset..end + b"endobj".len()))
     }
 
     fn read_object(
@@ -2169,6 +2179,15 @@ fn scan_number<N: std::str::FromStr>(input: &[u8], mut pos: usize) -> Result<(N,
 }
 
 /// The first index at or after `start` where `pattern` begins, or `None`.
+/// Start of every occurrence of `pattern` in `input`, in increasing order.
+fn find_all(input: &[u8], pattern: &[u8]) -> Vec<usize> {
+    input
+        .windows(pattern.len())
+        .enumerate()
+        .filter_map(|(pos, window)| (window == pattern).then_some(pos))
+        .collect()
+}
+
 fn find_from(input: &[u8], start: usize, pattern: &[u8]) -> Option<usize> {
     input
         .get(start..)?
@@ -3055,4 +3074,24 @@ fn sequential_and_parallel_loads_treat_a_malformed_object_alike() {
         assert_eq!(sequential.objects.len(), intact.objects.len() - 1);
         assert_same_document(&sequential, &parallel);
     }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn raw_object_range_ends_at_the_first_endobj_after_the_header() {
+    let buffer = b"%PDF-1.7\n1 0 obj\n<< /A 1 >>\nendobj\n2 0 obj\n(text)\nendobj\n3 0 obj\n(no end)\n";
+    let reader = Reader::with_options(buffer, LoadOptions::default());
+    let endobjs = find_all(buffer, b"endobj");
+    let range = |header: &[u8]| {
+        let offset = find_from(buffer, 0, header).unwrap();
+        reader.raw_object_range(offset, &endobjs)
+    };
+
+    let (id, first) = range(b"1 0 obj").unwrap();
+    assert_eq!(id, (1, 0));
+    assert_eq!(&buffer[first], b"1 0 obj\n<< /A 1 >>\nendobj");
+    let (id, second) = range(b"2 0 obj").unwrap();
+    assert_eq!(id, (2, 0));
+    assert_eq!(&buffer[second], b"2 0 obj\n(text)\nendobj");
+    assert!(range(b"3 0 obj").is_err());
 }
