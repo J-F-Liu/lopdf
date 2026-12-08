@@ -9,7 +9,9 @@ pub struct SaveOptions {
     /// Enable cross-reference streams instead of traditional xref tables
     pub use_xref_streams: bool,
 
-    /// Enable linearization (fast web view)
+    /// Not implemented: lopdf does not write linearized (fast web view) files yet, and this
+    /// option is ignored. A document is saved the same way whether it is `true` or `false`.
+    /// It is kept so that code which sets it keeps compiling.
     pub linearize: bool,
 
     /// Configuration for object streams
@@ -63,7 +65,7 @@ impl SaveOptionsBuilder {
         self
     }
 
-    /// Enable or disable linearization
+    /// Set [`SaveOptions::linearize`], which is not implemented and is ignored when saving.
     pub fn linearize(mut self, value: bool) -> Self {
         self.linearize = value;
         self
