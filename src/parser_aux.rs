@@ -158,11 +158,13 @@ impl Document {
         for operation in &content.operations {
             match operation.operator.as_ref() {
                 "Tf" => {
+                    // A malformed `Tf` yields an `Err` chunk like any other bad operand, so the
+                    // page's other chunks are still returned.
                     let current_font = operation
                         .operands
                         .first()
-                        .ok_or_else(|| Error::Syntax("missing font operand".to_string()))?
-                        .as_name();
+                        .ok_or_else(|| Error::Syntax("missing font operand".to_string()))
+                        .and_then(Object::as_name);
                     current_encoding = match current_font {
                         Ok(font) => encodings.get(font),
                         Err(err) => {
@@ -1153,6 +1155,43 @@ mod tests {
             font.get_font_encoding(&doc),
             Err(crate::Error::DictType { expected: "Font", .. })
         ));
+    }
+
+    /// A `Tf` without operands (here a page whose `1e2 Tf` the parser reads as an `e2`
+    /// operator and an empty `Tf`) yields an `Err` chunk instead of failing the whole page,
+    /// as a `Tf` whose operand has the wrong type already does.
+    #[test]
+    fn extract_text_chunks_keeps_the_page_text_around_a_tf_without_operands() {
+        use crate::Object;
+        use crate::content::Operation;
+        use crate::creator::tests::create_document_with_operations;
+
+        let doc = create_document_with_operations(vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tj", vec![Object::string_literal("before")]),
+            Operation::new("ET", vec![]),
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![]),
+            Operation::new("Tj", vec![Object::string_literal("unknown-font")]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tj", vec![Object::string_literal("after")]),
+            Operation::new("ET", vec![]),
+        ]);
+
+        let chunks = doc.extract_text_chunks(&[1]);
+        let text: String = chunks.iter().filter_map(|chunk| chunk.as_ref().ok()).cloned().collect();
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["before", "after"]);
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(
+                    |chunk| matches!(chunk, Err(crate::Error::Syntax(message)) if message == "missing font operand")
+                )
+                .count(),
+            1,
+            "{chunks:?}"
+        );
     }
 
     /// A ToUnicode CMap with one codespace range and the given `bfchar` lines.
