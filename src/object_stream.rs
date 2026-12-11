@@ -66,7 +66,10 @@ impl ObjectStream {
             Some(max) => stream.get_plain_content_with_limit(max)?,
             None => stream.get_plain_content()?,
         };
+        Self::from_decoded(stream, &content)
+    }
 
+    pub(crate) fn from_decoded(stream: &Stream, content: &[u8]) -> Result<ObjectStream> {
         if content.is_empty() {
             return Ok(ObjectStream {
                 objects: BTreeMap::new(),
