@@ -65,15 +65,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Create outline objects (bookmarks)
-    for i in 0..25 {
-        doc.add_object(dictionary! {
-            "Title" => format!("Chapter {}: Introduction to Section {}", i, i),
-            "Count" => 0,
-            "Dest" => format!("section_{}", i)
-        });
-    }
-
     let resources_id = doc.add_object(dictionary! {
         "Font" => dictionary! {
             "F1" => font_ids[0],
@@ -126,9 +117,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
 
+    // Create outline objects (bookmarks) linked from the catalog. Each item
+    // points at the single page; the items are chained via Next from First.
+    let outlines_id = doc.new_object_id();
+    let mut next_outline = None;
+    let mut last_outline = None;
+    for i in (0..25).rev() {
+        let mut item = dictionary! {
+            "Title" => Object::string_literal(format!(
+                "Chapter {}: Introduction to Section {}",
+                i, i
+            )),
+            "Parent" => outlines_id,
+            "Dest" => vec![page_id.into(), "Fit".into()],
+        };
+        if let Some(next) = next_outline {
+            item.set("Next", next);
+        }
+        let outline_id = doc.add_object(item);
+        if last_outline.is_none() {
+            last_outline = Some(outline_id);
+        }
+        next_outline = Some(outline_id);
+    }
+    let outlines = dictionary! {
+        "Type" => "Outlines",
+        "First" => next_outline.unwrap(),
+        "Last" => last_outline.unwrap(),
+        "Count" => 25_i32,
+    };
+    doc.objects.insert(outlines_id, Object::Dictionary(outlines));
+
     let catalog_id = doc.add_object(dictionary! {
         "Type" => "Catalog",
         "Pages" => pages_id,
+        "Outlines" => outlines_id,
     });
 
     doc.trailer.set("Root", catalog_id);
@@ -162,18 +185,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  - text_heavy_traditional.pdf");
     println!("  - text_heavy_compressed.pdf");
 
-    // Analyze the compressed PDF
+    // Analyze the compressed PDF. Loading expands any object streams into
+    // regular objects, so check the raw bytes for /ObjStm instead.
     println!("\nAnalyzing compressed PDF:");
-    let compressed_doc = load_document("text_heavy_compressed.pdf")?;
-    let has_objstm = compressed_doc.objects.values().any(|obj| {
-        if let Object::Dictionary(dict) = obj
-            && let Ok(Object::Name(name)) = dict.get(b"Type")
-        {
-            return name == b"ObjStm";
-        }
-        false
-    });
+    let raw = std::fs::read("text_heavy_compressed.pdf")?;
+    let has_objstm = raw.windows(7).any(|window| window == b"/ObjStm");
     println!("Uses object streams: {}", has_objstm);
+
+    let compressed_doc = load_document("text_heavy_compressed.pdf")?;
+    let has_outline = compressed_doc
+        .catalog()
+        .map(|catalog| catalog.has(b"Outlines"))
+        .unwrap_or(false);
+    println!("Has outline: {}", has_outline);
 
     Ok(())
 }
