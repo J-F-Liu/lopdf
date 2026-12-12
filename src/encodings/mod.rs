@@ -68,6 +68,23 @@ const UNICODE_PREDEFINED_CMAPS: &[&[u8]] = &[
     b"UniKS-UTF16-V",
 ];
 
+/// The legacy multi-byte charset whose codes a predefined CJK CMap reads (ISO 32000-1,
+/// Table 118), for CMaps whose character codes are that charset's byte sequences.
+/// Decoding the codes with the charset gives the text a font with such a CMap shows
+/// when it has no `/ToUnicode` CMap. Vertical (`-V`) CMaps use the same codes.
+fn legacy_cjk_cmap_charset(name: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let base = name.strip_suffix(b"-H").or_else(|| name.strip_suffix(b"-V"))?;
+    match base {
+        b"GB-EUC" | b"GBpc-EUC" | b"GBK-EUC" | b"GBKp-EUC" => Some(encoding_rs::GBK),
+        b"GBK2K" => Some(encoding_rs::GB18030),
+        b"B5pc" | b"HKscs-B5" | b"ETen-B5" | b"ETenms-B5" => Some(encoding_rs::BIG5),
+        b"EUC" => Some(encoding_rs::EUC_JP),
+        b"83pv-RKSJ" | b"90ms-RKSJ" | b"90msp-RKSJ" | b"90pv-RKSJ" | b"Add-RKSJ" => Some(encoding_rs::SHIFT_JIS),
+        b"KSC-EUC" | b"KSCms-UHC" | b"KSCms-UHC-HW" | b"KSCpc-EUC" => Some(encoding_rs::EUC_KR),
+        _ => None,
+    }
+}
+
 pub enum Encoding<'a> {
     OneByteEncoding(&'a CodedCharacterSet),
     SimpleEncoding(&'a [u8]),
@@ -144,7 +161,13 @@ impl Encoding<'_> {
                 bytes_to_string(&WIN_ANSI_ENCODING, bytes, out)?;
                 Ok(())
             }
-            Self::SimpleEncoding(_) => Err(Error::CharacterEncoding),
+            Self::SimpleEncoding(name) => match legacy_cjk_cmap_charset(name) {
+                Some(charset) => {
+                    out.push_str(charset.decode_without_bom_handling(bytes).0.as_ref());
+                    Ok(())
+                }
+                None => Err(Error::CharacterEncoding),
+            },
             Self::Differences(differences) => differences.bytes_to_string(bytes, out),
         }
     }
@@ -285,9 +308,34 @@ mod tests {
     }
 
     #[test]
-    fn non_unicode_predefined_cmap_is_still_unsupported() {
-        let decoded = Encoding::SimpleEncoding(b"90ms-RKSJ-H").bytes_to_string(&[0x82, 0xA0]);
-        assert!(matches!(decoded, Err(Error::CharacterEncoding)));
+    fn legacy_cjk_predefined_cmaps_decode_with_their_charset() {
+        let cases: [(&[u8], &[u8], &str); 8] = [
+            (b"KSCms-UHC-H", &[0xC7, 0xD1, 0xB1, 0xDB, 0x41], "한글A"),
+            (b"KSC-EUC-V", &[0xB0, 0xA1], "가"),
+            (b"90ms-RKSJ-H", &[0x82, 0xA0, 0x41], "あA"),
+            (b"EUC-H", &[0xA4, 0xA2], "あ"),
+            (b"GBK-EUC-H", &[0xD6, 0xD0, 0xCE, 0xC4], "中文"),
+            (b"GBK2K-H", &[0xD6, 0xD0], "中"),
+            (b"B5pc-H", &[0xA4, 0xA4, 0xA4, 0xE5], "中文"),
+            (b"ETen-B5-V", &[0xA4, 0xA4], "中"),
+        ];
+        for (name, bytes, expected) in cases {
+            let decoded = Encoding::SimpleEncoding(name).bytes_to_string(bytes);
+            assert_eq!(decoded.unwrap(), expected, "{}", String::from_utf8_lossy(name));
+        }
+    }
+
+    #[test]
+    fn other_non_unicode_predefined_cmaps_are_still_unsupported() {
+        // CNS-EUC (EUC-TW) and the ISO-2022 style `H`/`V` CMaps have no decoder here.
+        for name in [b"CNS-EUC-H".as_slice(), b"H", b"V"] {
+            let decoded = Encoding::SimpleEncoding(name).bytes_to_string(&[0x30, 0x22]);
+            assert!(
+                matches!(decoded, Err(Error::CharacterEncoding)),
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 
     #[test]

@@ -1098,6 +1098,34 @@ mod tests {
 
         assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hello Worlds");
     }
+    /// A Type0 font with a predefined legacy CJK CMap and no ToUnicode CMap shows the
+    /// charset's text, here Korean in the UHC (cp949) codes of `/KSCms-UHC-H`.
+    #[test]
+    fn extract_text_decodes_a_legacy_cjk_predefined_cmap() {
+        use crate::Object;
+        use crate::content::Operation;
+        use crate::creator::tests::create_document_with_operations;
+
+        let mut doc = create_document_with_operations(vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![100.into(), 700.into()]),
+            Operation::new("Tj", vec![Object::string_literal(&[0xC7u8, 0xD1, 0xB1, 0xDB][..])]),
+            Operation::new("ET", vec![]),
+        ]);
+        let font_id = doc
+            .objects
+            .iter()
+            .find(|(_, obj)| obj.as_dict().map(|d| d.has_type(b"Font")).unwrap_or(false))
+            .map(|(id, _)| *id)
+            .expect("font object exists");
+        let font = doc.get_object_mut(font_id).and_then(Object::as_dict_mut).unwrap();
+        font.set("Subtype", "Type0");
+        font.set("BaseFont", "HYGoThic-Medium");
+        font.set("Encoding", "KSCms-UHC-H");
+
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "한글");
+    }
 
     /// A simple font whose `/Encoding` (or `/BaseEncoding`) names no known encoding, such as
     /// `/NULL` in pdf.js's `bug859204.pdf`, is read with StandardEncoding instead of failing.
