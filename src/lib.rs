@@ -52,7 +52,7 @@ pub use linearization::Linearization;
 pub use load_options::{DEFAULT_MAX_DECOMPRESSED_SIZE, FilterFunc, LoadOptions};
 pub use object_stream::{ObjectStream, ObjectStreamBuilder, ObjectStreamConfig};
 pub use outlines::Outline;
-pub use reader::{PdfMetadata, Reader};
+pub use reader::{DecompressionBudget, PdfMetadata, Reader};
 pub use save_options::{SaveOptions, SaveOptionsBuilder};
 pub use toc::{Toc, TocType};
 pub use writer::Writer;

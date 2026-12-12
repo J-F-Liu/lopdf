@@ -27,7 +27,7 @@ use crate::load_options::{FilterFunc, LoadOptions};
 use crate::object_stream::ObjectStream;
 use crate::parser;
 use crate::xref::{Xref, XrefEntry, XrefRecovery, XrefType, decode_xref_stream_with_limit};
-use crate::{Dictionary, Document, Error, IncrementalDocument, Object, ObjectId, Result};
+use crate::{Dictionary, Document, Error, IncrementalDocument, Object, ObjectId, Result, Stream};
 
 /// Open `path` and report its size, so the caller can pre-size the buffer it
 /// reads the file into.
@@ -355,6 +355,7 @@ pub struct Reader<'a> {
     /// Defaults to [`crate::DEFAULT_MAX_DECOMPRESSED_SIZE`]; `None` applies no
     /// limit. See [`crate::LoadOptions`].
     pub max_decompressed_size: Option<usize>,
+    decompression_budget: Option<DecompressionBudget>,
     /// Rebuild the cross-reference table by scanning before reading it as written. See
     /// [`LoadOptions::force_reconstruct`].
     pub force_reconstruct: bool,
@@ -381,6 +382,28 @@ pub struct Reader<'a> {
     /// (`Some(true)`) whatever the document's size.
     #[cfg(all(test, feature = "rayon"))]
     parallel: Option<bool>,
+}
+
+/// A shared limit for the decoded bytes used to load one or more PDF documents.
+#[derive(Clone, Debug)]
+pub struct DecompressionBudget {
+    limit: usize,
+    // None records an exceeded limit even when a lenient path skips an object.
+    remaining: Arc<Mutex<Option<usize>>>,
+}
+
+impl DecompressionBudget {
+    /// Create a budget with the given byte limit. Clones use the same allowance.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: Arc::new(Mutex::new(Some(limit))),
+        }
+    }
+
+    fn limit_error(&self) -> Error {
+        DecompressError::MemoryLimitExceeded { limit: self.limit }.into()
+    }
 }
 
 /// The objects that `xref` lists as free.
@@ -546,6 +569,7 @@ impl<'a> Reader<'a> {
             password: options.password,
             strict: options.strict,
             max_decompressed_size: options.max_decompressed_size,
+            decompression_budget: options.decompression_budget,
             force_reconstruct: options.force_reconstruct,
             normal_offsets: Vec::new(),
             raw_ranges: BTreeMap::new(),
@@ -554,6 +578,70 @@ impl<'a> Reader<'a> {
             #[cfg(all(test, feature = "rayon"))]
             parallel: None,
         }
+    }
+
+    fn decode_with_budget<T>(&self, decode: impl FnOnce(Option<usize>) -> Result<(T, usize)>) -> Result<T> {
+        let Some(budget) = &self.decompression_budget else {
+            return decode(self.max_decompressed_size).map(|(decoded, _)| decoded);
+        };
+        let mut allowance = budget.remaining.lock().unwrap();
+        let remaining = allowance.ok_or_else(|| budget.limit_error())?;
+        let limit = self
+            .max_decompressed_size
+            .map_or(remaining, |limit| limit.min(remaining));
+        match decode(Some(limit)) {
+            Ok((decoded, size)) => {
+                *allowance = remaining.checked_sub(size);
+                allowance.ok_or_else(|| budget.limit_error())?;
+                Ok(decoded)
+            }
+            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) if limit == remaining => {
+                *allowance = None;
+                Err(budget.limit_error())
+            }
+            Err(error) => {
+                // Decoders cannot report progress on error. Charge their allowance
+                // so retrying a failed load cannot repeat work for free.
+                *allowance = Some(remaining - limit);
+                Err(error)
+            }
+        }
+    }
+
+    fn check_decompression_budget(&self) -> Result<()> {
+        if let Some(budget) = &self.decompression_budget
+            && budget.remaining.lock().unwrap().is_none()
+        {
+            return Err(budget.limit_error());
+        }
+        Ok(())
+    }
+
+    fn decode_object_stream(&self, stream: &Stream) -> Result<ObjectStream> {
+        let contents = self.decode_with_budget(|limit| {
+            let contents = match limit {
+                Some(limit) => stream.get_plain_content_with_limit(limit)?,
+                None => stream.get_plain_content()?,
+            };
+            let size = contents.len();
+            Ok((contents, size))
+        })?;
+        ObjectStream::from_decoded(stream, &contents)
+    }
+
+    pub(crate) fn decode_xref_stream(&self, stream: Stream) -> Result<(Xref, Dictionary)> {
+        let decoded = self.decode_with_budget(|limit| {
+            let mut stream = stream;
+            if stream.is_compressed() {
+                match limit {
+                    Some(limit) => stream.decompress_with_limit(limit)?,
+                    None => stream.decompress()?,
+                }
+            }
+            let size = stream.content.len();
+            Ok((stream, size))
+        })?;
+        decode_xref_stream_with_limit(decoded, None)
     }
 
     /// Read metadata (title and page count) without loading the entire document.
@@ -800,6 +888,8 @@ impl<'a> Reader<'a> {
             self.load_objects_raw(filter_func)?;
         }
 
+        self.check_decompression_budget()?;
+
         // Object-stream members join `objects` after `max_id` was derived from the xref size,
         // so raise the ceiling to the highest loaded object.
         if let Some(&max_loaded_id) = self.document.objects.keys().next_back() {
@@ -815,6 +905,7 @@ impl<'a> Reader<'a> {
             let options = LoadOptions {
                 password: self.password.clone(),
                 max_decompressed_size: self.max_decompressed_size,
+                decompression_budget: self.decompression_budget.clone(),
                 force_reconstruct: true,
                 ..LoadOptions::default()
             };
@@ -827,6 +918,7 @@ impl<'a> Reader<'a> {
             }
         }
 
+        self.check_decompression_budget()?;
         Ok(self.document)
     }
 
@@ -834,23 +926,32 @@ impl<'a> Reader<'a> {
     /// objects once all standard resolution fails. With `force_reconstruct`, rebuild first, and
     /// resolve only if the scan finds no usable trailer.
     fn load_xref_and_trailer(&mut self) -> Result<(Xref, Dictionary)> {
-        if self.force_reconstruct
-            && let Some(reconstructed) = self.reconstruct_xref_and_trailer()
-        {
-            warn!("rebuilt the cross-reference table by scanning for indirect objects, as requested");
-            return Ok(reconstructed);
+        self.check_decompression_budget()?;
+        if self.force_reconstruct {
+            let rebuilt = self.reconstruct_xref_and_trailer();
+            self.check_decompression_budget()?;
+            if let Some(rebuilt) = rebuilt {
+                warn!("rebuilt the cross-reference table by scanning for indirect objects, as requested");
+                return Ok(rebuilt);
+            }
         }
-        match self.resolve_xref_and_trailer() {
+        let resolved = self.resolve_xref_and_trailer();
+        self.check_decompression_budget()?;
+        match resolved {
             Ok(resolved) => Ok(resolved),
             // The scan already found nothing usable.
             Err(err) if self.force_reconstruct => Err(err),
-            Err(err) => match self.reconstruct_xref_and_trailer() {
-                Some(reconstructed) => {
-                    warn!("cross-reference resolution failed ({err}); recovered by scanning for indirect objects");
-                    Ok(reconstructed)
+            Err(err) => {
+                let rebuilt = self.reconstruct_xref_and_trailer();
+                self.check_decompression_budget()?;
+                match rebuilt {
+                    Some(rebuilt) => {
+                        warn!("cross-reference resolution failed ({err}); recovered by scanning for indirect objects");
+                        Ok(rebuilt)
+                    }
+                    None => Err(err),
                 }
-                None => Err(err),
-            },
+            }
         }
     }
 
@@ -979,7 +1080,7 @@ impl<'a> Reader<'a> {
                 if let Some(container_obj) = self.document.objects.get(&(container_id, 0))
                     && let Ok(stream) = container_obj.as_stream()
                 {
-                    match ObjectStream::new_with_limit(stream, self.max_decompressed_size) {
+                    match self.decode_object_stream(stream) {
                         Ok(object_stream) => {
                             for (obj_num, _index) in objects_in_stream {
                                 let obj_id = (obj_num, 0);
@@ -1123,7 +1224,7 @@ impl<'a> Reader<'a> {
 
                 if let Ok(stream) = object.as_stream() {
                     if stream.dict.has_type(b"ObjStm") && !is_encrypted {
-                        let obj_stream = match ObjectStream::new_with_limit(stream, self.max_decompressed_size) {
+                        let obj_stream = match self.decode_object_stream(stream) {
                             Ok(obj_stream) => obj_stream,
                             // Resource limits apply even when malformed objects may be skipped.
                             Err(e @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(e),
@@ -1314,7 +1415,7 @@ impl<'a> Reader<'a> {
         let without_length = matches!(&object, Ok(Object::Stream(stream))
             if stream.start_position.is_some() && matches!(stream.dict.get(b"Length"), Ok(Object::Reference(_))));
         let decoded = object
-            .and_then(|object| ObjectStream::new_with_limit(object.as_stream()?, self.max_decompressed_size))
+            .and_then(|object| self.decode_object_stream(object.as_stream()?))
             .map(Arc::new);
         if !without_length && !matches!(decoded, Err(Error::ReferenceCycle(_) | Error::ReferenceLimit)) {
             self.object_streams
@@ -1927,7 +2028,7 @@ impl<'a> Reader<'a> {
             if !stream.dict.has_type(b"XRef") {
                 continue;
             }
-            let (stream_xref, dictionary) = match decode_xref_stream_with_limit(stream, self.max_decompressed_size) {
+            let (stream_xref, dictionary) = match self.decode_xref_stream(stream) {
                 Ok(decoded) => decoded,
                 Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
                     *over_limit = true;

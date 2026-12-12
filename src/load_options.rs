@@ -1,4 +1,4 @@
-use crate::Object;
+use crate::{DecompressionBudget, Object};
 
 /// Type alias for the filter function used during PDF loading.
 ///
@@ -59,6 +59,10 @@ pub struct LoadOptions {
     /// Defaults to [`DEFAULT_MAX_DECOMPRESSED_SIZE`]. `None` applies no limit; use it
     /// only for PDFs from a trusted source.
     pub max_decompressed_size: Option<usize>,
+    /// Budget for decoded object and cross-reference streams during loading.
+    /// Cloning a configured budget shares the allowance across related loads.
+    /// Defaults to `None` (only the per-stream limit applies).
+    pub decompression_budget: Option<DecompressionBudget>,
     /// When `true`, rebuild the cross-reference table by scanning the file for indirect
     /// objects instead of reading it as written, as lenient loading does when the
     /// cross-reference data cannot be read. Use it for a file whose cross-reference data
@@ -77,6 +81,7 @@ impl Default for LoadOptions {
             filter: None,
             strict: false,
             max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            decompression_budget: None,
             force_reconstruct: false,
         }
     }
@@ -89,6 +94,7 @@ impl std::fmt::Debug for LoadOptions {
             .field("filter", &self.filter.map(|_| "fn(..)"))
             .field("strict", &self.strict)
             .field("max_decompressed_size", &self.max_decompressed_size)
+            .field("decompression_budget", &self.decompression_budget)
             .field("force_reconstruct", &self.force_reconstruct)
             .finish()
     }
