@@ -51,12 +51,17 @@ impl Document {
     ) -> (Option<ObjectId>, Option<ObjectId>, i64) {
         let mut first: Option<ObjectId> = None;
         let mut last: Option<ObjectId> = None;
-        let count = parent.1.len();
+        let mut count = 0;
         for i in parent.1 {
+            // `Bookmark::children` is public, so it can name a bookmark that was never added.
+            let Some(bookmark) = self.bookmark_table.get(i) else {
+                continue;
+            };
+            count += 1;
+
             let mut child = Dictionary::new();
             let id: ObjectId = (next_object_number(maxid), 0);
             let info_id: ObjectId = (next_object_number(maxid), 0);
-            let bookmark = self.bookmark_table.get(i).unwrap();
 
             let info = dictionary! {
                 "D" =>  vec![bookmark.page.into(), Object::Name("Fit".into())],
@@ -116,7 +121,7 @@ impl Document {
             processed.insert(info_id, info);
         }
 
-        (first, last, count as i64)
+        (first, last, count)
     }
 
     /// # Panics

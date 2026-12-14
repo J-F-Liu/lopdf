@@ -46,6 +46,11 @@ fn paeth_predict(left: u8, above: u8, upperleft: u8) -> u8 {
     }
 }
 
+/// Undo `filter` on the row `current`, given the decoded row above it.
+///
+/// # Panics
+///
+/// Panics if `previous` is shorter than `current`.
 pub fn decode_row(filter: FilterType, bpp: usize, previous: &[u8], current: &mut [u8]) {
     use self::FilterType::*;
     let len = current.len();
@@ -120,6 +125,11 @@ pub fn decode_frame(content: &[u8], bpp: usize, bytes_per_row: usize) -> Result<
     Ok(decoded)
 }
 
+/// Apply the filter `method` to the row `current`, given the unfiltered row above it.
+///
+/// # Panics
+///
+/// Panics if `previous` is shorter than `current`.
 pub fn encode_row(method: FilterType, bpp: usize, previous: &[u8], current: &mut [u8]) {
     use self::FilterType::*;
     let len = current.len();

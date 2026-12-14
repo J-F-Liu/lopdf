@@ -57,6 +57,14 @@ fn md5_object_key(extended_key: &[u8], file_key_len: usize) -> Vec<u8> {
     Md5::digest(extended_key)[..key_len].to_vec()
 }
 
+/// `Rc4::new` asserts that the key is 1 to 256 bytes long.
+fn rc4_with_key(key: &[u8]) -> Result<Rc4, DecryptionError> {
+    if key.is_empty() || key.len() > 256 {
+        return Err(DecryptionError::InvalidKeyLength);
+    }
+    Ok(Rc4::new(key))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Rc4CryptFilter;
 
@@ -70,11 +78,11 @@ impl CryptFilter for Rc4CryptFilter {
     }
 
     fn encrypt(&self, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
-        Ok(Rc4::new(key).encrypt(plaintext))
+        Ok(rc4_with_key(key)?.encrypt(plaintext))
     }
 
     fn decrypt(&self, key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
-        Ok(Rc4::new(key).decrypt(ciphertext))
+        Ok(rc4_with_key(key)?.decrypt(ciphertext))
     }
 }
 

@@ -201,7 +201,11 @@ pub use crate::parser_aux::{decode_xref_stream, decode_xref_stream_with_limit};
 
 /// Encode a field value as big-endian bytes with specified width
 fn encode_field(value: u64, width: usize, output: &mut Vec<u8>) {
-    for i in (0..width).rev() {
+    const VALUE_BYTES: usize = size_of::<u64>();
+
+    // A field wider than the value is padded with leading zeros.
+    output.resize(output.len() + width.saturating_sub(VALUE_BYTES), 0);
+    for i in (0..width.min(VALUE_BYTES)).rev() {
         output.push((value >> (i * 8)) as u8);
     }
 }
