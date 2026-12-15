@@ -644,6 +644,34 @@ impl<'a> Reader<'a> {
         decode_xref_stream_with_limit(decoded, None)
     }
 
+    /// A reader that has read the header, the cross-reference data and the trailer of `buffer`,
+    /// and no object yet. [`Reader::get_object`] then reads one object at a time and decodes each
+    /// object stream once, within `options.max_decompressed_size` and
+    /// `options.decompression_budget`. An encrypted file is opened with `options.password`.
+    /// `options.filter` is not applied.
+    pub fn open(buffer: &'a [u8], options: LoadOptions) -> Result<Self> {
+        let mut reader = Self::with_options(buffer, options);
+        reader.document.version = reader.read_trailer()?;
+        if reader.document.trailer.get(b"Encrypt").is_ok() {
+            reader.setup_encryption_for_metadata()?;
+        }
+        Ok(reader)
+    }
+
+    /// Read the header, the cross-reference data and the trailer, and return the version.
+    fn read_trailer(&mut self) -> Result<String> {
+        let offset = self.buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0);
+        self.buffer = &self.buffer[offset..];
+
+        let version = parser::header(self.buffer, self.strict).ok_or(ParseError::InvalidFileHeader)?;
+
+        let (xref, trailer) = self.load_xref_and_trailer()?;
+
+        self.set_reference_table(xref);
+        self.document.trailer = trailer;
+        Ok(version)
+    }
+
     /// Read metadata (title and page count) without loading the entire document.
     /// This is much faster for large PDFs when you only need basic information.
     ///
@@ -665,15 +693,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_metadata_once(&mut self) -> Result<PdfMetadata> {
-        let offset = self.buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0);
-        self.buffer = &self.buffer[offset..];
-
-        let version = parser::header(self.buffer, self.strict).ok_or(ParseError::InvalidFileHeader)?;
-
-        let (xref, trailer) = self.load_xref_and_trailer()?;
-
-        self.set_reference_table(xref);
-        self.document.trailer = trailer.clone();
+        let version = self.read_trailer()?;
         let encrypted = self.document.trailer.get(b"Encrypt").is_ok();
         // For encrypted PDFs, set up decryption so the Info dictionary can be read. Without a
         // usable password, report what we have rather than failing the whole call; callers
@@ -3195,4 +3215,62 @@ fn raw_object_range_ends_at_the_first_endobj_after_the_header() {
     assert_eq!(id, (2, 0));
     assert_eq!(&buffer[second], b"2 0 obj\n(text)\nendobj");
     assert!(range(b"3 0 obj").is_err());
+}
+
+/// A catalog, an empty page tree, and an object stream that nothing refers to.
+#[cfg(all(test, not(feature = "async")))]
+fn pdf_with_unused_object_stream() -> Vec<u8> {
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 4 /Length 11 >>\nstream\n4 0 [0 0 0]\nendstream".to_vec(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (number, object) in (1..).zip(objects) {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{number} 0 obj\n").bytes());
+        pdf.extend(object);
+        pdf.extend(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend(b"xref\n0 4\n0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes());
+    pdf
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn open_reads_only_the_objects_asked_for() {
+    let pdf = pdf_with_unused_object_stream();
+    assert!(Document::load_mem(&pdf).unwrap().objects.contains_key(&(4, 0)));
+
+    let reader = Reader::open(&pdf, LoadOptions::default()).unwrap();
+    assert_eq!(reader.document.version, "1.7");
+    let root = reader
+        .document
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .unwrap();
+    let catalog = reader.get_object(root, &mut HashSet::new()).unwrap();
+    let pages = catalog
+        .as_dict()
+        .and_then(|c| c.get(b"Pages"))
+        .and_then(Object::as_reference)
+        .unwrap();
+    let pages = reader.get_object(pages, &mut HashSet::new()).unwrap();
+    assert_eq!(
+        pages
+            .as_dict()
+            .and_then(|p| p.get(b"Count"))
+            .and_then(Object::as_i64)
+            .unwrap(),
+        0
+    );
+    assert!(reader.document.objects.is_empty());
+    assert!(reader.object_streams.lock().unwrap().is_empty());
 }
