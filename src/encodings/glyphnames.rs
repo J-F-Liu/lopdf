@@ -32,20 +32,31 @@ macro_rules! glyphs {
                 $(pub const $rest: Glyph = Glyph($code);)*
             )*
 
-            pub fn from_name(name: &[u8]) -> Option<Self> {
-                // No byte string literal in const, but `as_bytes` is const since 1.32.
+            /// Every glyph name with its code, in table order. Data rather than a `match`: a
+            /// match over these thousands of names compiles to a single function of about half a
+            /// megabyte, and a WebAssembly engine needs over a gigabyte to optimize that function
+            /// once it runs hot.
+            const NAMES: &'static [(&'static [u8], u16)] = &[
                 $(
-                    const $first: &[u8] = stringify!($first).as_bytes();
-                    $(const $rest: &[u8] = stringify!($rest).as_bytes();)*
+                    (stringify!($first).as_bytes(), $code),
+                    $((stringify!($rest).as_bytes(), $code),)*
                 )*
+            ];
 
-                match name {
-                    $(
-                        $first => Some(Self::$first),
-                        $($rest => Some(Self::$rest),)*
-                    )*
-                    _ => None,
-                }
+            pub fn from_name(name: &[u8]) -> Option<Self> {
+                static BY_NAME: std::sync::OnceLock<Vec<(&'static [u8], u16)>> = std::sync::OnceLock::new();
+                let by_name = BY_NAME.get_or_init(|| {
+                    // Stable sort, then keep the first of equal names: the entry a `match` in
+                    // table order would have taken.
+                    let mut by_name = Self::NAMES.to_vec();
+                    by_name.sort_by_key(|&(name, _)| name);
+                    by_name.dedup_by_key(|&mut (name, _)| name);
+                    by_name
+                });
+                by_name
+                    .binary_search_by_key(&name, |&(name, _)| name)
+                    .ok()
+                    .map(|i| Self(by_name[i].1))
             }
         }
 
@@ -3798,4 +3809,41 @@ glyphs! {
     0xffe3 = [macronmonospace];
     0xffe5 = [yenmonospace];
     0xffe6 = [wonmonospace];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Glyph;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_name_resolves_to_its_own_code() {
+        let mut seen = HashSet::new();
+        for &(name, code) in Glyph::NAMES {
+            // A repeated name resolves to its first entry, as the old `match` did.
+            if seen.insert(name) {
+                assert_eq!(
+                    Glyph::from_name(name),
+                    Some(Glyph(code)),
+                    "{}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        }
+        assert!(seen.len() > 4000);
+    }
+
+    #[test]
+    fn names_and_aliases_resolve_and_others_do_not() {
+        assert_eq!(Glyph::from_name(b"A"), Some(Glyph::A));
+        assert_eq!(Glyph::from_name(b"space"), Some(Glyph(0x0020)));
+        assert_eq!(Glyph::from_name(b"spacehackarabic"), Some(Glyph(0x0020)));
+        assert_eq!(Glyph::from_name(b"Euro"), Some(Glyph(0x20ac)));
+        assert_eq!(Glyph::from_name(b"euro"), Some(Glyph(0x20ac)));
+        assert_eq!(Glyph::from_name(b"parenleftBigg"), Some(Glyph(0x0028)));
+        assert_eq!(Glyph::from_name(b"Eur"), None);
+        assert_eq!(Glyph::from_name(b"EURO"), None);
+        assert_eq!(Glyph::from_name(b""), None);
+        assert_eq!(Glyph::from_name(b"not-a-glyph"), None);
+    }
 }
