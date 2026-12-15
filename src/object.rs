@@ -437,10 +437,10 @@ impl Dictionary {
             // font has no ToUnicode CMap or it cannot be read.
             if let Ok(stream) = self.get_deref(b"ToUnicode", doc).and_then(Object::as_stream) {
                 match self.get_to_unicode_encoding(stream, limit) {
-                    Ok(Encoding::UnicodeMapEncoding(cmap)) if self.is_simple_font() => {
+                    Ok(Encoding::UnicodeMapEncoding(cmap)) if self.is_simple_font(doc) => {
                         return self.get_simple_font_unicode_encoding(&cmap, doc, limit);
                     }
-                    Ok(Encoding::UnicodeMapEncoding(cmap)) if self.has_identity_encoding() => {
+                    Ok(Encoding::UnicodeMapEncoding(cmap)) if self.has_identity_encoding(doc) => {
                         return Ok(Encoding::UnicodeMapEncoding(cmap.with_two_byte_codespace()));
                     }
                     Ok(encoding) => return Ok(encoding),
@@ -471,19 +471,19 @@ impl Dictionary {
     }
 
     /// Whether this is a simple font, whose character codes are one byte (ISO 32000-1, 9.6.1).
-    fn is_simple_font(&self) -> bool {
+    fn is_simple_font(&self, doc: &Document) -> bool {
         matches!(
-            self.get(b"Subtype").and_then(Object::as_name),
+            self.get_deref(b"Subtype", doc).and_then(Object::as_name),
             Ok(b"Type1" | b"MMType1" | b"TrueType" | b"Type3")
         )
     }
 
     /// Whether this is a composite font encoded `Identity-H` or `Identity-V`, whose character codes
     /// are two bytes (ISO 32000-1, 9.7.5.2).
-    fn has_identity_encoding(&self) -> bool {
-        self.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type0".as_slice())
+    fn has_identity_encoding(&self, doc: &Document) -> bool {
+        self.get_deref(b"Subtype", doc).and_then(Object::as_name).ok() == Some(b"Type0".as_slice())
             && matches!(
-                self.get(b"Encoding").and_then(Object::as_name),
+                self.get_deref(b"Encoding", doc).and_then(Object::as_name),
                 Ok(b"Identity-H" | b"Identity-V")
             )
     }
@@ -535,34 +535,39 @@ impl Dictionary {
                 }
                 Object::Dictionary(ref dict) => {
                     // `/Type` is optional, but must be `/Encoding` when present.
-                    match dict.get(b"Type").and_then(Object::as_name) {
-                        Ok(b"Encoding") | Err(_) => {
-                            let mut base = None;
-
-                            if let Ok(base_encoding) = dict.get(b"BaseEncoding")
-                                && let Ok(name) = base_encoding.as_name()
-                            {
-                                base = Some(self.base_encoding(doc, name, limit)?);
+                    match dict.get_deref(b"Type", doc) {
+                        Ok(obj) => {
+                            if obj.as_name().ok() != Some(b"Encoding".as_slice()) {
+                                return Err(Error::ObjectType {
+                                    expected: "Encoding Dictionary",
+                                    found: "Dictionary with Type other than /Encoding",
+                                });
                             }
-
-                            let base = match base {
-                                Some(base) => base,
-                                None => Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING),
-                            };
-
-                            let Ok(differences) = dict.get(b"Differences") else {
-                                return Ok(base);
-                            };
-                            let differences = self.differences(base, differences.as_array()?)?;
-                            return Ok(Encoding::Differences(differences));
                         }
-                        _ => {
-                            return Err(Error::ObjectType {
-                                expected: "Encoding Dictionary",
-                                found: "Dictionary with Type other than /Encoding",
-                            });
-                        }
+                        Err(Error::DictKey(_)) => {}
+                        Err(err) => return Err(err),
                     }
+
+                    let mut base = None;
+
+                    if let Ok(base_encoding) = dict.get_deref(b"BaseEncoding", doc)
+                        && let Ok(name) = base_encoding.as_name()
+                    {
+                        base = Some(self.base_encoding(doc, name, limit)?);
+                    }
+
+                    let base = match base {
+                        Some(base) => base,
+                        None => Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING),
+                    };
+
+                    let differences = match dict.get_deref(b"Differences", doc) {
+                        Ok(differences) => differences,
+                        Err(Error::DictKey(_)) => return Ok(base),
+                        Err(err) => return Err(err),
+                    };
+                    let differences = self.differences(base, differences.as_array()?)?;
+                    return Ok(Encoding::Differences(differences));
                 }
                 ref object => {
                     return Err(object.type_error("Name or Reference or Dictionary"));
@@ -588,7 +593,7 @@ impl Dictionary {
             // A simple font can only name one of the encodings above (ISO 32000-1, Table 111);
             // any other name is not a CMap and has no decoder, so read the codes with
             // StandardEncoding as for a font without `/Encoding`.
-            name if self.is_simple_font() => {
+            name if self.is_simple_font(doc) => {
                 log::warn!(
                     "Unknown encoding /{} for a simple font, using StandardEncoding",
                     String::from_utf8_lossy(name)
