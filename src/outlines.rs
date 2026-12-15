@@ -78,10 +78,15 @@ impl Document {
             {
                 outlines.push(outline);
             }
-            if let Ok(first) = node.get(b"First") {
+            // A /First that doesn't lead to a dictionary is skipped like a /Next is.
+            if let Ok(first) = self.get_dict_in_dict(node, b"First") {
                 let sub_outlines = Vec::new();
-                let sub_outlines =
-                    self.get_outlines_impl(Some(first.clone()), Some(sub_outlines), named_destinations, depth + 1)?;
+                let sub_outlines = self.get_outlines_impl(
+                    Some(Object::Dictionary(first.clone())),
+                    Some(sub_outlines),
+                    named_destinations,
+                    depth + 1,
+                )?;
                 if let Some(sub_outlines) = sub_outlines
                     && !sub_outlines.is_empty()
                     && let Some(ref mut outlines) = outlines
