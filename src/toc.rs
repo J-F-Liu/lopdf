@@ -745,4 +745,47 @@ mod tests {
         assert_eq!(actual, [("Intro", 1), ("Explicit", 1)]);
         assert!(toc.errors.is_empty());
     }
+
+    #[test]
+    fn skip_children_that_are_not_dictionaries() {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id });
+        let pages = dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+        // A /First to an object that isn't there, as when the object stream holding it can't be
+        // read, and a /First that isn't a reference.
+        let missing = doc.new_object_id();
+        let outlines_id = doc.new_object_id();
+        let after = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("After"),
+            "Parent" => outlines_id,
+            "Dest" => vec![page_id.into(), "Fit".into()],
+        });
+        let number = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Number"),
+            "Parent" => outlines_id,
+            "Dest" => vec![page_id.into(), "Fit".into()],
+            "First" => 7,
+            "Next" => after,
+        });
+        let dangling = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Dangling"),
+            "Parent" => outlines_id,
+            "Dest" => vec![page_id.into(), "Fit".into()],
+            "First" => missing,
+            "Next" => number,
+        });
+        let outlines = dictionary! { "Type" => "Outlines", "First" => dangling };
+        doc.objects.insert(outlines_id, Object::Dictionary(outlines));
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines_id });
+        doc.trailer.set("Root", catalog_id);
+
+        let toc = doc.get_toc().unwrap();
+        let actual: Vec<_> = toc.toc.iter().map(|entry| (entry.title.as_str(), entry.page)).collect();
+        assert_eq!(actual, [("Dangling", 1), ("Number", 1), ("After", 1)]);
+        assert!(toc.errors.is_empty());
+    }
 }
