@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::{Dictionary, Document, Object, ObjectId};
+use crate::{Dictionary, Document, Error, Object, ObjectId};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
@@ -177,9 +177,12 @@ impl Document {
 
     /// Renumber objects with a custom starting id, this is very useful in case of multiple
     /// document object insertions in a single main document
+    ///
+    /// # Panics
+    ///
+    /// Panics if the objects need IDs past `u32::MAX`, as [`Document::new_object_id`] does.
     pub fn renumber_objects_with(&mut self, starting_id: u32) {
         let mut replace = BTreeMap::new();
-        let mut new_id = starting_id;
         let mut i = 0;
 
         // Check if we need to order the pages first, as this means the first page doesn't have a lower ID.
@@ -239,12 +242,18 @@ impl Document {
         let mut ids = self.objects.keys().cloned().collect::<Vec<ObjectId>>();
         ids.sort_unstable();
 
-        for id in ids {
+        let max_id = match ids.len() {
+            0 => starting_id.saturating_sub(1),
+            count => u32::try_from(count - 1)
+                .ok()
+                .and_then(|offset| starting_id.checked_add(offset))
+                .unwrap_or_else(|| panic!("{}", Error::ObjectIdOverflow)),
+        };
+
+        for (id, new_id) in ids.into_iter().zip(starting_id..=max_id) {
             if id.0 != new_id {
                 replace.insert(id, (new_id, id.1));
             }
-
-            new_id += 1;
         }
 
         let mut objects = BTreeMap::new();
@@ -272,7 +281,7 @@ impl Document {
 
         self.traverse_objects(action);
 
-        self.max_id = new_id - 1;
+        self.max_id = max_id;
     }
 
     pub fn change_content_stream(&mut self, stream_id: ObjectId, content: Vec<u8>) {

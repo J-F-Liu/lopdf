@@ -81,6 +81,10 @@ pub struct FontData {
 impl FontData {
     /// Create a new `FontData` instance by parsing the provided TTF file.
     /// The TTF file is expected to be in bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `font_file` is not a font that can be parsed.
     pub fn new(font_file: &[u8], font_name: String) -> Self {
         use skrifa::MetadataProvider;
         use skrifa::instance::{LocationRef, Size};
