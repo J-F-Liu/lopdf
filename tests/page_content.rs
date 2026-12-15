@@ -128,3 +128,29 @@ fn change_page_content_replaces_referenced_array() {
         .collect();
     assert_eq!(ops, ["m"]);
 }
+
+#[test]
+fn encode_writes_back_inline_images_whose_length_is_not_resolved() {
+    // The data length of these images can't be worked out from their dictionaries: a colour
+    // space named in the page resources, and a CCITTFax filter. Re-encoding must keep them.
+    for data in [
+        &b"q BI /W 2 /H 1 /BPC 8 /CS /CS0 ID \x01\x02\nEI Q"[..],
+        b"q BI /W 8 /H 1 /IM true /F /CCF /DP << /K -1 /Columns 8 >> ID \x26\xa0\nEI Q",
+    ] {
+        let content = Content::decode(data).unwrap();
+        let encoded = content.encode().unwrap();
+        let decoded = Content::decode(&encoded).unwrap();
+
+        let ops: Vec<&str> = decoded.operations.iter().map(|o| o.operator.as_str()).collect();
+        assert_eq!(
+            ops,
+            ["q", "BI", "Q"],
+            "encoded: {:?}",
+            String::from_utf8_lossy(&encoded)
+        );
+        let image = decoded.operations[1].operands[0].as_stream().unwrap();
+        let original = content.operations[1].operands[0].as_stream().unwrap();
+        assert_eq!(image.content, original.content);
+        assert_eq!(&image.content[..], &data[data.len() - 7..data.len() - 5]);
+    }
+}

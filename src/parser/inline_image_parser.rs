@@ -24,7 +24,7 @@ fn dict_get_with_abbr<'a>(dict: &'a Dictionary, key_abbr: &[u8], key: &[u8]) -> 
 fn inline_image(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
     let (input, dict) = inner_dictionary(crate::reader::MAX_NESTING_DEPTH).parse(input)?;
     let (input, _) = pair(tag(&b"ID"[..]), inline_image_data_separator).parse(input)?;
-    match data_stream(input, dict) {
+    match data_stream(input, dict.clone()) {
         Ok((after_input, mut stream)) => {
             if let Some(rest) = (content_space, tag(&b"EI"[..]), content_space)
                 .parse(after_input)
@@ -42,19 +42,23 @@ fn inline_image(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
                 return Ok((rest, (vec![Object::Stream(stream)], String::from("BI"))));
             }
             log::warn!("Inline image data shorter than resolved by its dictionary");
-            skip_stream(input)
+            data_up_to_ei(input, dict)
         }
         Err(e) => {
-            log::warn!("Skip inline image: {e}");
-            skip_stream(input)
+            log::warn!("Inline image data length not resolved, reading up to EI: {e}");
+            data_up_to_ei(input, dict)
         }
     }
 }
 
-fn skip_stream(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
-    let (_, rest) = search_end_of_inline_image(input)
+/// Keep the image with its data up to `EI` when its length cannot be worked out from the
+/// dictionary, e.g. for a colour space named in the page resources or a CCITTFax filter, so that
+/// `Content::encode` writes the image back instead of a bare `BI` operator.
+fn data_up_to_ei(input: ParserInput, dict: Dictionary) -> NomResult<(Vec<Object>, String)> {
+    let (end, rest) = search_end_of_inline_image(input)
         .ok_or_else(|| nom::Err::Failure(nom::error::Error::from_error_kind(input, ErrorKind::Fail)))?;
-    Ok((rest, (vec![], String::from("BI"))))
+    let stream = Stream::new(dict, input[..end].to_vec());
+    Ok((rest, (vec![Object::Stream(stream)], String::from("BI"))))
 }
 
 // EI surrounded by whitespace
@@ -428,7 +432,7 @@ ID
 EI
 (Hello) Tj Q";
         let out = content(test_span(input)).unwrap();
-        // Should have: q, moveto, BI (skipped), Tj, Q = 5 operations
+        // Should have: q, moveto, BI (kept up to EI), Tj, Q = 5 operations
         let ops: Vec<&str> = out.operations.iter().map(|o| o.operator.as_str()).collect();
         assert!(ops.contains(&"q"), "missing q, got: {:?}", ops);
         assert!(ops.contains(&"Tj"), "missing Tj, got: {:?}", ops);
@@ -449,13 +453,17 @@ EI
             let out = content(test_span(&input)).unwrap();
             let ops: Vec<&str> = out.operations.iter().map(|o| o.operator.as_str()).collect();
             assert_eq!(ops, vec!["q", "BI", "Tj", "Q"]);
-            assert!(out.operations[1].operands.is_empty());
+            // The image is kept with its data up to EI.
+            match out.operations[1].operands.as_slice() {
+                [Object::Stream(image)] => assert_eq!(image.content, b"\x00\x00\x00"),
+                operands => panic!("expected the image as a stream, got {operands:?}"),
+            }
         }
     }
 
     #[test]
     fn inline_image_skipped_to_ei_after_any_white_space() {
-        // Filters aren't decoded yet, so an image with one is skipped by looking for EI.
+        // Filters aren't decoded yet, so the data of an image with one is read up to EI.
         // Any white-space character can delimit EI, and the stream can end right after it.
         for (end, expected) in [
             (&b"\tEI\tQ"[..], &["q", "BI", "Q"][..]),
