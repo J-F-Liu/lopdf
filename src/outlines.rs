@@ -150,7 +150,10 @@ impl Document {
         let mut cur = Some(outline);
 
         while let Some(id) = cur.take() {
-            let outline = self.get_dictionary(id)?;
+            // A /First or /Next that doesn't lead to a dictionary ends the list, like in get_outlines.
+            let Ok(outline) = self.get_dictionary(id) else {
+                break;
+            };
             let first = outline.get(b"First").ok().and_then(|v| v.as_reference().ok());
             let next = outline.get(b"Next").ok().and_then(|v| v.as_reference().ok());
 
@@ -162,5 +165,55 @@ impl Document {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Document, Object};
+
+    #[test]
+    fn delete_outlines_with_missing_items() {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id });
+        let pages = dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+        // A /First and a /Next to objects that aren't there, as when the object stream holding
+        // them can't be read.
+        let missing_first = doc.new_object_id();
+        let missing_next = doc.new_object_id();
+        let outlines_id = doc.new_object_id();
+        let child = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Child"),
+            "Dest" => vec![page_id.into(), "Fit".into()],
+            "Next" => missing_next,
+        });
+        let second = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Second"),
+            "Parent" => outlines_id,
+            "Dest" => vec![page_id.into(), "Fit".into()],
+            "First" => child,
+        });
+        let first = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("First"),
+            "Parent" => outlines_id,
+            "Dest" => vec![page_id.into(), "Fit".into()],
+            "First" => missing_first,
+            "Next" => second,
+        });
+        let outlines = dictionary! { "Type" => "Outlines", "First" => first, "Last" => second };
+        doc.objects.insert(outlines_id, Object::Dictionary(outlines));
+        let catalog_id =
+            doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines_id });
+        doc.trailer.set("Root", catalog_id);
+
+        doc.delete_outlines().unwrap();
+
+        for id in [outlines_id, first, second, child] {
+            assert!(!doc.objects.contains_key(&id));
+        }
+        assert!(!doc.catalog().unwrap().has(b"Outlines"));
     }
 }
