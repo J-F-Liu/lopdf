@@ -1,4 +1,4 @@
-use lopdf::{DecompressError, Dictionary, Document, Error, LoadOptions, Object, Stream};
+use lopdf::{DecompressError, Dictionary, Document, Error, LoadOptions, Object, Stream, dictionary};
 
 const PAYLOAD: &[u8] = b"BrotliDecode works across filter layers.";
 const COMPRESSED_PAYLOAD: &[u8] = &[
@@ -74,16 +74,31 @@ fn brotli_xref_stream_decodes_during_load_with_the_same_limit() {
 }
 
 #[test]
-fn brotli_filter_ignores_decode_parms() {
-    // pdf.js/pypdf ignore /DecodeParms predictors, and the PDF Association's prototype files
-    // carry none on Brotli streams, so the bytes must pass through unmodified.
-    let mut parms = Dictionary::new();
-    parms.set("Predictor", 12);
-    parms.set("Columns", 4);
-    let mut dict = Dictionary::new();
-    dict.set("Filter", Object::from("BrotliDecode"));
-    dict.set("DecodeParms", Object::Dictionary(parms));
-    let stream = Stream::new(dict, COMPRESSED_PAYLOAD.to_vec());
+fn brotli_filter_applies_predictor_parameters() {
+    let expected = [100, 3, 101, 2, 102, 1];
+    for (predictor, encoded) in [
+        (12, b"\x0b\x04\x80\x02\x64\x03\x02\x01\xff\x02\x01\xff\x03".as_slice()),
+        (2, b"\x8b\x02\x80\x64\x9f\x65\x9d\x66\x9b\x03".as_slice()),
+    ] {
+        let stream = Stream::new(
+            dictionary! {
+                "Filter" => "BrotliDecode",
+                "DecodeParms" => dictionary! {"Predictor" => predictor, "Columns" => 2},
+            },
+            encoded.to_vec(),
+        );
+        assert_eq!(stream.decompressed_content().unwrap(), expected);
+    }
 
-    assert_eq!(stream.decompressed_content().unwrap(), PAYLOAD);
+    let stream = Stream::new(
+        dictionary! {
+            "Filter" => vec![Object::from("ASCIIHexDecode"), Object::from("BrotliDecode")],
+            "DecodeParms" => vec![
+                Object::Null,
+                Object::Dictionary(dictionary! {"Predictor" => 12, "Columns" => 2}),
+            ],
+        },
+        b"0b04800264030201ff0201ff03>".to_vec(),
+    );
+    assert_eq!(stream.decompressed_content().unwrap(), expected);
 }
