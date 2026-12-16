@@ -992,7 +992,7 @@ impl Stream {
             };
             output = match filter {
                 b"FlateDecode" | b"Fl" => Self::decompress_zlib(input, params, limit)?,
-                b"BrotliDecode" => Self::decompress_brotli(input, limit)?,
+                b"BrotliDecode" => Self::decompress_brotli(input, params, limit)?,
                 b"LZWDecode" | b"LZW" => Self::decompress_lzw(input, params, limit)?,
                 b"ASCII85Decode" | b"A85" => Self::decode_ascii85(input, limit)?,
                 b"ASCIIHexDecode" | b"AHx" => Self::decode_ascii_hex(input, limit)?,
@@ -1005,7 +1005,7 @@ impl Stream {
         Ok(output)
     }
 
-    fn decompress_brotli(input: &[u8], limit: Option<usize>) -> Result<Vec<u8>> {
+    fn decompress_brotli(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> Result<Vec<u8>> {
         use brotli_decompressor::Decompressor;
 
         // Unlike the Flate path there is no raw-deflate fallback, so a corrupt stream
@@ -1014,10 +1014,7 @@ impl Stream {
         Self::read_capped(Decompressor::new(input, 4096), &mut output, limit)
             .map_err(|err| Error::InvalidStream(format!("Brotli decompression failed: {err}")))?;
         reject_over_limit(output.len(), limit)?;
-        // /DecodeParms predictors are deliberately NOT applied: pdf.js and pypdf ignore them
-        // and only MuPDF applies them. They would also corrupt [/BrotliDecode /FlateDecode]
-        // chains, since the shared dict-form /DecodeParms reaches every filter.
-        Ok(output)
+        Self::decompress_predictor(output, params, limit)
     }
 
     /// Read `reader` to end, appending to `output`. When `limit` is `Some(max)`,
