@@ -155,9 +155,41 @@ impl Document {
         // each text with different encoding is extracted as separate chunk
         let mut current_encoding = None;
         let mut current_text = String::new();
+        let mut line = TextLine::default();
         for operation in &content.operations {
             match operation.operator.as_ref() {
+                "BT" => line.matrix = IDENTITY,
+                "TL" => {
+                    if let Some([leading]) = operands_as_floats(&operation.operands) {
+                        line.leading = leading;
+                    }
+                }
+                // PDF 32000-1 §9.4.2: `Td` and `TD` move to the start of a line offset from the
+                // current one, and `Tm` sets the line's matrix. A vertical move of at least half
+                // the font size is a new line; a smaller one is a raised or lowered run.
+                "Td" | "TD" => {
+                    if let Some([tx, ty]) = operands_as_floats(&operation.operands) {
+                        if operation.operator == "TD" {
+                            line.leading = -ty;
+                        }
+                        line.translate(tx, ty);
+                        if line.is_new_line(ty) {
+                            end_line(&mut current_text, &mut collected_chunks_and_errs);
+                        }
+                    }
+                }
+                "Tm" => {
+                    if let Some(matrix) = operands_as_floats(&operation.operands) {
+                        let ty = line.set_matrix(matrix);
+                        if line.is_new_line(ty) {
+                            end_line(&mut current_text, &mut collected_chunks_and_errs);
+                        }
+                    }
+                }
                 "Tf" => {
+                    if let Some(size) = operation.operands.get(1).and_then(|size| size.as_float_f64().ok()) {
+                        line.font_size = size;
+                    }
                     // A malformed `Tf` yields an `Err` chunk like any other bad operand, so the
                     // page's other chunks are still returned.
                     let current_font = operation
@@ -191,6 +223,7 @@ impl Document {
                 // the single string operand.
                 "'" => match current_encoding {
                     Some(encoding) => {
+                        line.next_line();
                         if !current_text.ends_with('\n') {
                             current_text.push('\n');
                         }
@@ -205,6 +238,7 @@ impl Document {
                 // rendering spacing; operand 2 is the string to show.
                 "\"" => match current_encoding {
                     Some(encoding) => {
+                        line.next_line();
                         if !current_text.ends_with('\n') {
                             current_text.push('\n');
                         }
@@ -219,8 +253,12 @@ impl Document {
                 },
                 // PDF 32000-1 §9.4.2: `T*` moves to the next line, approximated as `\n`
                 // like the `ET` arm above.
-                "T*" if !current_text.ends_with('\n') => current_text.push('\n'),
-                "T*" => {}
+                "T*" => {
+                    line.next_line();
+                    if !current_text.ends_with('\n') {
+                        current_text.push('\n');
+                    }
+                }
                 "ET" if !current_text.ends_with('\n') => current_text.push('\n'),
                 "ET" => {}
                 _ => {}
@@ -374,6 +412,86 @@ impl Document {
         self.change_page_content(page_id, modified_content)
     }
 }
+const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// The text line matrix, font size and leading that `extract_text` follows to tell
+/// where the text moves to a new line (PDF 32000-1 §9.4.2).
+struct TextLine {
+    matrix: [f64; 6],
+    font_size: f64,
+    leading: f64,
+}
+
+impl Default for TextLine {
+    fn default() -> Self {
+        TextLine {
+            matrix: IDENTITY,
+            font_size: 0.0,
+            leading: 0.0,
+        }
+    }
+}
+
+impl TextLine {
+    /// Move the line origin by `(tx, ty)` in text space, as `Td` does.
+    fn translate(&mut self, tx: f64, ty: f64) {
+        let [a, b, c, d, e, f] = self.matrix;
+        self.matrix[4] = tx * a + ty * c + e;
+        self.matrix[5] = tx * b + ty * d + f;
+    }
+
+    /// Move to the next line, as `T*` does.
+    fn next_line(&mut self) {
+        self.translate(0.0, -self.leading);
+    }
+
+    /// Replace the line matrix, as `Tm` does, and return how far the new origin lies
+    /// from the old one along the old matrix's y axis, in text space units.
+    fn set_matrix(&mut self, matrix: [f64; 6]) -> f64 {
+        let [a, b, c, d, e, f] = self.matrix;
+        let det = a * d - b * c;
+        let dy = if det == 0.0 {
+            0.0
+        } else {
+            (a * (matrix[5] - f) - b * (matrix[4] - e)) / det
+        };
+        self.matrix = matrix;
+        dy
+    }
+
+    /// Whether a vertical move of `dy` text space units starts a new line.
+    fn is_new_line(&self, dy: f64) -> bool {
+        dy != 0.0 && dy.abs() >= self.font_size / 2.0
+    }
+}
+
+fn operands_as_floats<const N: usize>(operands: &[Object]) -> Option<[f64; N]> {
+    let mut floats = [0.0; N];
+    if operands.len() != N {
+        return None;
+    }
+    for (float, operand) in floats.iter_mut().zip(operands) {
+        *float = operand.as_float_f64().ok()?;
+    }
+    Some(floats)
+}
+
+/// End the line being collected. If the current chunk is empty, as right after a `Tf`,
+/// end the previous chunk instead.
+fn end_line(current_text: &mut String, chunks: &mut [Result<String>]) {
+    let text = if current_text.is_empty() {
+        match chunks.last_mut() {
+            Some(Ok(previous)) => previous,
+            _ => return,
+        }
+    } else {
+        current_text
+    };
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+}
+
 fn collect_text(text: &mut String, encoding: &Encoding, operands: &[Object]) -> Result<()> {
     for operand in operands.iter() {
         match operand {
@@ -1072,6 +1190,102 @@ mod tests {
             between.contains('\n'),
             "T* did not insert a line break between Tj strings: between={between:?}"
         );
+    }
+
+    fn extract_text_of_operations(operations: Vec<crate::content::Operation>) -> String {
+        crate::creator::tests::create_document_with_operations(operations)
+            .extract_text(&[1])
+            .unwrap()
+    }
+
+    fn op(operator: &str, operands: Vec<crate::Object>) -> crate::content::Operation {
+        crate::content::Operation::new(operator, operands)
+    }
+
+    fn show(text: &str) -> crate::content::Operation {
+        op("Tj", vec![crate::Object::string_literal(text)])
+    }
+
+    /// PDF 32000-1 §9.4.2 — `Td` and `TD` start a new line when they move the text down by
+    /// a line, so two lines do not run together.
+    #[test]
+    fn extract_text_breaks_the_line_at_a_vertical_td_or_td_move() {
+        for moving in ["Td", "TD"] {
+            let text = extract_text_of_operations(vec![
+                op("BT", vec![]),
+                op("Tf", vec!["F1".into(), 12.into()]),
+                op("Td", vec![50.into(), 700.into()]),
+                show("Line one"),
+                op(moving, vec![0.into(), (-14).into()]),
+                show("Line two"),
+                op(moving, vec![0.into(), (-14).into()]),
+                show("Line three"),
+                op("ET", vec![]),
+            ]);
+            assert_eq!(text, "Line one\nLine two\nLine three\n", "{moving}");
+        }
+    }
+
+    /// A `Tm` that puts the text on another baseline starts a new line; one that stays on
+    /// the baseline does not.
+    #[test]
+    fn extract_text_breaks_the_line_at_a_tm_to_another_baseline() {
+        let tm = |x: i64, y: i64| op("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()]);
+        let text = extract_text_of_operations(vec![
+            op("BT", vec![]),
+            op("Tf", vec!["F1".into(), 12.into()]),
+            tm(50, 700),
+            show("Line one"),
+            tm(120, 700),
+            show(" continued"),
+            tm(50, 686),
+            show("Line two"),
+            op("ET", vec![]),
+        ]);
+        assert_eq!(text, "Line one continued\nLine two\n");
+    }
+
+    /// The line break falls after the text of the previous font run when a `Tf` comes
+    /// between the move and the next string, and a move along the line or a raised run
+    /// (less than half the font size) does not break it.
+    #[test]
+    fn extract_text_keeps_a_line_across_horizontal_and_small_moves() {
+        let text = extract_text_of_operations(vec![
+            op("BT", vec![]),
+            op("Tf", vec!["F1".into(), 12.into()]),
+            op("Td", vec![50.into(), 700.into()]),
+            show("x"),
+            op("Td", vec![6.into(), 4.into()]),
+            show("2"),
+            op("Td", vec![40.into(), 0.into()]),
+            show(" end"),
+            op("Td", vec![(-46).into(), (-18).into()]),
+            op("Tf", vec!["F1".into(), 12.into()]),
+            show("next"),
+            op("ET", vec![]),
+        ]);
+        assert_eq!(text, "x2 end\nnext\n");
+    }
+
+    /// `T*` moves by the leading, so a `Tm` back to the baseline `T*` left is not a new line.
+    #[test]
+    fn extract_text_follows_the_leading_across_t_star() {
+        let text = extract_text_of_operations(vec![
+            op("BT", vec![]),
+            op("Tf", vec!["F1".into(), 12.into()]),
+            op("TL", vec![14.into()]),
+            op("Td", vec![50.into(), 700.into()]),
+            show("one"),
+            op("T*", vec![]),
+            show("two"),
+            op(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 90.into(), 686.into()],
+            ),
+            show(" three"),
+            op("ET", vec![]),
+        ]);
+        assert_eq!(text, "one\ntwo three\n");
     }
 
     /// A TJ word gap written as a real number breaks words like an integer one does.
