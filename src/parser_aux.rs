@@ -158,30 +158,34 @@ impl Document {
         let mut line = TextLine::default();
         for operation in &content.operations {
             match operation.operator.as_ref() {
-                "BT" => line.matrix = IDENTITY,
+                "BT" => {
+                    line.matrix = IDENTITY;
+                    line.start_line();
+                }
                 "TL" => {
                     if let Some([leading]) = operands_as_floats(&operation.operands) {
                         line.leading = leading;
                     }
                 }
                 // PDF 32000-1 §9.4.2: `Td` and `TD` move to the start of a line offset from the
-                // current one, and `Tm` sets the line's matrix. A vertical move of at least half
-                // the font size is a new line; a smaller one is a raised or lowered run.
+                // current one, and `Tm` sets the line's matrix. A move off the line's baseline by
+                // at least half the font height is a new line; a smaller one is a raised or
+                // lowered run, such as a superscript or a subscript.
                 "Td" | "TD" => {
                     if let Some([tx, ty]) = operands_as_floats(&operation.operands) {
                         if operation.operator == "TD" {
                             line.leading = -ty;
                         }
                         line.translate(tx, ty);
-                        if line.is_new_line(ty) {
+                        if line.moved_to_new_line() {
                             end_line(&mut current_text, &mut collected_chunks_and_errs);
                         }
                     }
                 }
                 "Tm" => {
                     if let Some(matrix) = operands_as_floats(&operation.operands) {
-                        let ty = line.set_matrix(matrix);
-                        if line.is_new_line(ty) {
+                        line.matrix = matrix;
+                        if line.moved_to_new_line() {
                             end_line(&mut current_text, &mut collected_chunks_and_errs);
                         }
                     }
@@ -189,6 +193,7 @@ impl Document {
                 "Tf" => {
                     if let Some(size) = operation.operands.get(1).and_then(|size| size.as_float_f64().ok()) {
                         line.font_size = size;
+                        line.include_font();
                     }
                     // A malformed `Tf` yields an `Err` chunk like any other bad operand, so the
                     // page's other chunks are still returned.
@@ -415,11 +420,21 @@ impl Document {
 const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// The text line matrix, font size and leading that `extract_text` follows to tell
-/// where the text moves to a new line (PDF 32000-1 §9.4.2).
+/// where the text moves to a new line (PDF 32000-1 §9.4.2), and where the current line's
+/// baseline starts.
 struct TextLine {
     matrix: [f64; 6],
     font_size: f64,
     leading: f64,
+    /// Origin of the current line's baseline: its first run, or a later run in a larger
+    /// font, such as the text after a footnote mark. In the space `Tm` operands are given in.
+    start: [f64; 2],
+    /// Font height of the run at `start`, in the same space.
+    start_height: f64,
+    /// Direction of the current line's baseline, in the same space.
+    direction: [f64; 2],
+    /// Largest font height used on the current line, in the same space.
+    height: f64,
 }
 
 impl Default for TextLine {
@@ -428,6 +443,10 @@ impl Default for TextLine {
             matrix: IDENTITY,
             font_size: 0.0,
             leading: 0.0,
+            start: [0.0, 0.0],
+            start_height: 0.0,
+            direction: [1.0, 0.0],
+            height: 0.0,
         }
     }
 }
@@ -443,25 +462,58 @@ impl TextLine {
     /// Move to the next line, as `T*` does.
     fn next_line(&mut self) {
         self.translate(0.0, -self.leading);
+        self.start_line();
     }
 
-    /// Replace the line matrix, as `Tm` does, and return how far the new origin lies
-    /// from the old one along the old matrix's y axis, in text space units.
-    fn set_matrix(&mut self, matrix: [f64; 6]) -> f64 {
+    /// Take the current origin as the start of a new line.
+    fn start_line(&mut self) {
+        self.start = [self.matrix[4], self.matrix[5]];
+        self.direction = [self.matrix[0], self.matrix[1]];
+        self.start_height = self.font_height();
+        self.height = self.start_height;
+    }
+
+    /// Count the current font, set by `Tf` or scaled by `Tm`, in the current line's height.
+    fn include_font(&mut self) {
+        self.height = self.height.max(self.font_height());
+    }
+
+    /// The font size scaled by the line matrix's y axis.
+    fn font_height(&self) -> f64 {
+        self.font_size * self.matrix[2].hypot(self.matrix[3])
+    }
+
+    /// Whether the origin now lies on another line than the current line's start; if so,
+    /// it starts a new line there. A baseline turned to another direction is a new line.
+    /// Lines advance down the text space y axis: a move down by at least half the height of
+    /// the fonts on the line, the current one included, is a new line, and so is a move up
+    /// by the whole height of the fonts used on the line so far, while a smaller move is a
+    /// raised or lowered run such as a superscript or a subscript. Measuring from the line's
+    /// baseline rather than from the last run keeps nested scripts and a subscript that
+    /// follows a superscript on the line.
+    fn moved_to_new_line(&mut self) -> bool {
         let [a, b, c, d, e, f] = self.matrix;
         let det = a * d - b * c;
-        let dy = if det == 0.0 {
-            0.0
+        // A singular matrix draws nothing, so it does not move the text anywhere.
+        if det == 0.0 {
+            return false;
+        }
+        let [da, db] = self.direction;
+        let turned = (da * b - db * a).abs() > 0.01 * a.hypot(b) * da.hypot(db);
+        // The move along the text space y axis, scaled to the same units as `height`.
+        let dy = (a * (f - self.start[1]) - b * (e - self.start[0])) / det * c.hypot(d);
+        let down = self.height.max(self.font_height()) / 2.0;
+        let new_line = turned || dy != 0.0 && (dy <= -down || dy >= self.height);
+        if new_line {
+            self.start_line();
         } else {
-            (a * (matrix[5] - f) - b * (matrix[4] - e)) / det
-        };
-        self.matrix = matrix;
-        dy
-    }
-
-    /// Whether a vertical move of `dy` text space units starts a new line.
-    fn is_new_line(&self, dy: f64) -> bool {
-        dy != 0.0 && dy.abs() >= self.font_size / 2.0
+            if self.font_height() > self.start_height {
+                self.start = [e, f];
+                self.start_height = self.font_height();
+            }
+            self.include_font();
+        }
+        new_line
     }
 }
 
@@ -1286,6 +1338,103 @@ mod tests {
             op("ET", vec![]),
         ]);
         assert_eq!(text, "one\ntwo three\n");
+    }
+
+    /// TeX raises a superscript over a subscript, and a nested superscript, by more than
+    /// half the font size; they stay on the line, and the line goes on after them.
+    #[test]
+    fn extract_text_keeps_stacked_and_nested_scripts_on_the_line() {
+        let text = extract_text_of_operations(vec![
+            op("BT", vec![]),
+            op("Tf", vec!["F1".into(), 10.into()]),
+            op("Td", vec![50.into(), 700.into()]),
+            show("a"),
+            op("Tf", vec!["F1".into(), 7.into()]),
+            op("Td", vec![5.into(), 5.175.into()]),
+            show("(n)"),
+            op("Td", vec![0.into(), (-7.952).into()]),
+            show("i,j"),
+            op("Tf", vec!["F1".into(), 10.into()]),
+            op("Td", vec![15.into(), 2.777.into()]),
+            show(" and e"),
+            op("Tf", vec!["F1".into(), 7.into()]),
+            op("Td", vec![24.into(), 3.615.into()]),
+            show("-x"),
+            op("Tf", vec!["F1".into(), 5.into()]),
+            op("Td", vec![10.into(), 3.007.into()]),
+            show("2"),
+            op("Tf", vec!["F1".into(), 10.into()]),
+            op("Td", vec![8.into(), (-6.622).into()]),
+            show(" end"),
+            op("Tf", vec!["F1".into(), 7.into()]),
+            op("Td", vec![(-62).into(), (-8.4).into()]),
+            show("*"),
+            op("Tf", vec!["F1".into(), 10.into()]),
+            op("Td", vec![4.into(), (-3.6).into()]),
+            show("Note T"),
+            op("Td", vec![10.into(), (-2.2).into()]),
+            show("E"),
+            op("Td", vec![6.into(), 2.2.into()]),
+            show("X"),
+            op("ET", vec![]),
+        ]);
+        assert_eq!(text, "a(n)i,j and e-x2 end\n*Note TEX\n");
+    }
+
+    /// A producer that scales each run with `Tm`, sets `Tf` after it and flips the y axis
+    /// keeps a superscript on the line and breaks at the next baseline.
+    #[test]
+    fn extract_text_measures_tm_runs_by_their_scaled_font_height() {
+        let tm = |size: f64, x: f64, y: f64| {
+            op(
+                "Tm",
+                vec![size.into(), 0.into(), 0.into(), (-size).into(), x.into(), y.into()],
+            )
+        };
+        let text = extract_text_of_operations(vec![
+            op("BT", vec![]),
+            tm(10.0, 100.0, 135.0),
+            op("Tf", vec!["F1".into(), 1.into()]),
+            show("x"),
+            tm(7.0, 105.0, 131.4),
+            show("2"),
+            tm(10.0, 110.0, 135.0),
+            show(" and"),
+            tm(10.0, 100.0, 147.0),
+            show("next"),
+            tm(6.0, 100.0, 155.0),
+            show("1"),
+            tm(9.0, 104.0, 159.0),
+            show("Note"),
+            op("ET", vec![]),
+        ]);
+        assert_eq!(text, "x2 and\nnext\n1Note\n");
+    }
+
+    /// A `Tm` that turns the baseline starts a new line, and lines of rotated text break
+    /// where they move down their own y axis.
+    #[test]
+    fn extract_text_breaks_the_line_where_the_baseline_turns() {
+        let tm = |a: i64, b: i64, x: i64, y: i64| {
+            op(
+                "Tm",
+                vec![a.into(), b.into(), (-b).into(), a.into(), x.into(), y.into()],
+            )
+        };
+        let text = extract_text_of_operations(vec![
+            op("BT", vec![]),
+            op("Tf", vec!["F1".into(), 10.into()]),
+            tm(1, 0, 50, 700),
+            show("Rotated:"),
+            tm(0, 1, 100, 700),
+            show("up"),
+            op("Td", vec![0.into(), (-12).into()]),
+            show("down"),
+            tm(1, 0, 130, 700),
+            show("back"),
+            op("ET", vec![]),
+        ]);
+        assert_eq!(text, "Rotated:\nup\ndown\nback\n");
     }
 
     /// A TJ word gap written as a real number breaks words like an integer one does.
