@@ -31,7 +31,7 @@ flate2 = "1.1"
 image = { version = "0.25", optional = true }
 indexmap = "2.14"
 itoa = "1.0"
-jiff = { version = "0.2", optional = true }
+jiff = { version = "1", optional = true }
 getrandom = "0.4"
 log = "0.4"
 md-5 = "0.11"
