@@ -24,7 +24,7 @@ The PDF 2.0 specification is available [here](https://www.pdfa.org/announcing-no
 | `chrono-clock` | ✅ | `chrono` plus its `clock` feature: conversions to and from `DateTime<Local>`, the reading machine's own zone. Brings `iana-time-zone` and its per-platform chain. |
 | `rayon` | ✅ | Parallel object-stream and cross-reference parsing. |
 | `chrono` | | Conversions to and from `DateTime<FixedOffset>` and `DateTime<Utc>`, which is all a PDF date can express. Costs `chrono` and `num-traits`, nothing else. |
-| `jiff` | | Conversions to and from `jiff::Zoned` and `jiff::Timestamp`. Resolves named zones, so it needs a timezone database — bundled into the binary on Windows and on any wasm target. |
+| `jiff` | | Conversions to and from `jiff::ZonedDateTime` and `jiff::Timestamp`. Resolves named zones, so it needs a timezone database — bundled into the binary on Windows and on any wasm target. |
 | `time` | | Conversions to and from `time::OffsetDateTime` and `time::PrimitiveDateTime`. |
 | `serde` | | `Serialize`/`Deserialize` for the object model. |
 | `async` | | Tokio-based asynchronous document loading. |

@@ -74,10 +74,10 @@ mod chrono_clock_impl {
 mod jiff_impl {
     use crate::Object;
     use crate::datetime::{date_literal, date_with_offset};
-    use jiff::{Timestamp, Zoned};
+    use jiff::{Timestamp, ZonedDateTime};
 
-    impl From<Zoned> for Object {
-        fn from(date: Zoned) -> Self {
+    impl From<ZonedDateTime> for Object {
+        fn from(date: ZonedDateTime) -> Self {
             date_with_offset(date.strftime("D:%Y%m%d%H%M%S%:z'").to_string())
         }
     }
@@ -88,7 +88,7 @@ mod jiff_impl {
         }
     }
 
-    impl TryFrom<super::DateTime> for Zoned {
+    impl TryFrom<super::DateTime> for ZonedDateTime {
         type Error = jiff::Error;
 
         fn try_from(value: super::DateTime) -> Result<Self, Self::Error> {
@@ -97,10 +97,10 @@ mod jiff_impl {
             // Date formats from PDF 32000-1:2008 §7.9.4. Per the spec, a plus/minus O field
             // means local time is later/earlier than UT, a `Z` means equal to UT, and a missing
             // offset means GMT. Formats are tried in order, each more lenient than the last,
-            // and a `Zoned` is always returned to preserve the timezone.
-            Zoned::strptime("%Y%m%d%H%M%S%#z", &value.0)
+            // and a `ZonedDateTime` is always returned to preserve the timezone.
+            ZonedDateTime::strptime("%Y%m%d%H%M%S%#z", &value.0)
                 .or_else(|_| DateTime::strptime("%Y%m%d%H%M%SZ", &value.0).and_then(|dt| dt.in_tz("UTC")))
-                .or_else(|_| Zoned::strptime("%Y%m%d%H%M%#z", &value.0))
+                .or_else(|_| ZonedDateTime::strptime("%Y%m%d%H%M%#z", &value.0))
                 .or_else(|_| DateTime::strptime("%Y%m%d%H%MZ", &value.0).and_then(|dt| dt.in_tz("UTC")))
                 .or_else(|_| DateTime::strptime("%Y%m%d%H%M%S", &value.0).and_then(|dt| dt.in_tz("GMT")))
                 .or_else(|_| DateTime::strptime("%Y%m%d%H%M", &value.0).and_then(|dt| dt.in_tz("GMT")))
@@ -310,22 +310,22 @@ fn parse_datetime_utc() {
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_zoned() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
-    let time = Zoned::now().with().subsec_nanosecond(0).build().unwrap();
+    let time = ZonedDateTime::now().with().subsec_nanosecond(0).build().unwrap();
     let text: Object = time.clone().into();
-    let time2: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let time2: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert_eq!(time2, Some(time));
 }
 
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_timestamp() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
-    let time = Zoned::now().with().subsec_nanosecond(0).build().unwrap();
+    let time = ZonedDateTime::now().with().subsec_nanosecond(0).build().unwrap();
     let text: Object = time.timestamp().into();
-    let time2: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let time2: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert_eq!(time2, Some(time));
 }
 
@@ -353,21 +353,21 @@ fn parse_datetime_time_missing_chrono() {
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_datetime_seconds_missing_jiff() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
     // this is the example from the PDF reference, version 1.7, chapter 3.8.3
     let text = Object::string_literal("D:199812231952-08'00'");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert!(dt.is_some());
 }
 
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_datetime_time_missing_jiff() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
     let text = Object::string_literal("D:20040229");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert!(dt.is_some());
 }
 
@@ -463,15 +463,15 @@ fn parse_datetime_offset_missing_chrono() {
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_datetime_offset_missing_jiff() {
-    use jiff::{Timestamp, Zoned};
+    use jiff::{Timestamp, ZonedDateTime};
 
     let text = Object::string_literal("D:20240115123045");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     let expected: Timestamp = "2024-01-15T12:30:45Z".parse().unwrap();
     assert_eq!(dt.map(|dt| dt.timestamp()), Some(expected));
 
     let text = Object::string_literal("D:202401151230");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     let expected: Timestamp = "2024-01-15T12:30:00Z".parse().unwrap();
     assert_eq!(dt.map(|dt| dt.timestamp()), Some(expected));
 }
