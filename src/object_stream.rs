@@ -1,4 +1,5 @@
 use crate::parser;
+use crate::reader::ObjectCounter;
 use crate::writer::{Style, Writer};
 use crate::{Document, Error, Object, ObjectId, Result, Stream};
 use std::collections::BTreeMap;
@@ -66,10 +67,14 @@ impl ObjectStream {
             Some(max) => stream.get_plain_content_with_limit(max)?,
             None => stream.get_plain_content()?,
         };
-        Self::from_decoded(stream, &content)
+        Self::from_decoded(stream, &content, None)
     }
 
-    pub(crate) fn from_decoded(stream: &Stream, content: &[u8]) -> Result<ObjectStream> {
+    /// Parse the decoded `content` of `stream`, counting each member, and each object
+    /// inside one, against `budget`.
+    pub(crate) fn from_decoded(
+        stream: &Stream, content: &[u8], budget: Option<&ObjectCounter>,
+    ) -> Result<ObjectStream> {
         if content.is_empty() {
             return Ok(ObjectStream {
                 objects: BTreeMap::new(),
@@ -88,11 +93,24 @@ impl ObjectStream {
 
         let numbers_str = std::str::from_utf8(index_block).map_err(|e| Error::InvalidObjectStream(e.to_string()))?;
         // A comment is white space, and runs to the end of its line.
-        let numbers: Vec<_> = numbers_str
+        let numbers = numbers_str
             .split(['\r', '\n'])
             .flat_map(|line| line.split('%').next().unwrap_or_default().split_whitespace())
-            .map(|number| u32::from_str(number).ok())
-            .collect();
+            .map(|number| u32::from_str(number).ok());
+        // Each pair of numbers names a member. Stop reading them once they name more members
+        // than the budget has room for, before the list itself grows with the input.
+        let numbers: Vec<_> = match budget {
+            Some(counter) => {
+                let room = counter.remaining().saturating_mul(2).saturating_add(1);
+                let numbers: Vec<_> = numbers.take(room.saturating_add(1)).collect();
+                if numbers.len() > room {
+                    counter.charge(numbers.len() / 2);
+                    return Err(counter.limit_error());
+                }
+                numbers
+            }
+            None => numbers.collect(),
+        };
         let len = numbers.len() / 2 * 2; // Ensure only pairs.
 
         let n = stream.dict.get(b"N").and_then(Object::as_i64)?;
@@ -115,7 +133,7 @@ impl ObjectStream {
                 warn!("only whitespace after offset in object stream");
                 return None;
             }
-            let object = parser::direct_object(rest)?;
+            let object = parser::direct_object(rest, budget)?;
 
             Some(((id, 0), object))
         };
@@ -127,6 +145,13 @@ impl ObjectStream {
         };
         #[cfg(not(feature = "rayon"))]
         let objects = numbers[..len].chunks(2).filter_map(chunks_filter_map).collect();
+
+        // A member that passed the limit failed to parse and was skipped like a malformed one.
+        if let Some(counter) = budget
+            && counter.exceeded()
+        {
+            return Err(counter.limit_error());
+        }
 
         Ok(ObjectStream {
             objects,

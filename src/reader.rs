@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "rayon")]
@@ -356,6 +357,8 @@ pub struct Reader<'a> {
     /// limit. See [`crate::LoadOptions`].
     pub max_decompressed_size: Option<usize>,
     decompression_budget: Option<DecompressionBudget>,
+    /// Counts the objects parsed against [`LoadOptions::max_objects`].
+    object_counter: Option<ObjectCounter>,
     /// Rebuild the cross-reference table by scanning before reading it as written. See
     /// [`LoadOptions::force_reconstruct`].
     pub force_reconstruct: bool,
@@ -403,6 +406,47 @@ impl DecompressionBudget {
 
     fn limit_error(&self) -> Error {
         DecompressError::MemoryLimitExceeded { limit: self.limit }.into()
+    }
+}
+
+/// The number of objects parsed while loading one document, against
+/// [`LoadOptions::max_objects`]. Shared by the threads of a parallel load.
+#[derive(Debug)]
+pub(crate) struct ObjectCounter {
+    limit: usize,
+    parsed: AtomicUsize,
+}
+
+impl ObjectCounter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            parsed: AtomicUsize::new(0),
+        }
+    }
+
+    /// Count `count` more parsed objects. Returns `false` once the total passes the limit.
+    pub(crate) fn charge(&self, count: usize) -> bool {
+        let before = self
+            .parsed
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |parsed| {
+                Some(parsed.saturating_add(count))
+            })
+            .unwrap_or_else(|parsed| parsed);
+        before.saturating_add(count) <= self.limit
+    }
+
+    /// How many more objects may be parsed.
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.parsed.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.parsed.load(Ordering::Relaxed) > self.limit
+    }
+
+    pub(crate) fn limit_error(&self) -> Error {
+        Error::ObjectLimitExceeded { limit: self.limit }
     }
 }
 
@@ -570,6 +614,7 @@ impl<'a> Reader<'a> {
             strict: options.strict,
             max_decompressed_size: options.max_decompressed_size,
             decompression_budget: options.decompression_budget,
+            object_counter: options.max_objects.map(ObjectCounter::new),
             force_reconstruct: options.force_reconstruct,
             normal_offsets: Vec::new(),
             raw_ranges: BTreeMap::new(),
@@ -608,7 +653,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn check_decompression_budget(&self) -> Result<()> {
+    /// Fail if loading has used up the decompression budget or parsed more objects than
+    /// [`LoadOptions::max_objects`] allows. Lenient paths skip an object that fails to load,
+    /// so these limits are checked again after them.
+    fn check_load_limits(&self) -> Result<()> {
+        if let Some(counter) = &self.object_counter
+            && counter.exceeded()
+        {
+            return Err(counter.limit_error());
+        }
         if let Some(budget) = &self.decompression_budget
             && budget.remaining.lock().unwrap().is_none()
         {
@@ -626,7 +679,12 @@ impl<'a> Reader<'a> {
             let size = contents.len();
             Ok((contents, size))
         })?;
-        ObjectStream::from_decoded(stream, &contents)
+        ObjectStream::from_decoded(stream, &contents, self.object_counter())
+    }
+
+    /// The counter of parsed objects, when [`LoadOptions::max_objects`] is set.
+    pub(crate) fn object_counter(&self) -> Option<&ObjectCounter> {
+        self.object_counter.as_ref()
     }
 
     pub(crate) fn decode_xref_stream(&self, stream: Stream) -> Result<(Xref, Dictionary)> {
@@ -908,7 +966,7 @@ impl<'a> Reader<'a> {
             self.load_objects_raw(filter_func)?;
         }
 
-        self.check_decompression_budget()?;
+        self.check_load_limits()?;
 
         // Object-stream members join `objects` after `max_id` was derived from the xref size,
         // so raise the ceiling to the highest loaded object.
@@ -926,6 +984,7 @@ impl<'a> Reader<'a> {
                 password: self.password.clone(),
                 max_decompressed_size: self.max_decompressed_size,
                 decompression_budget: self.decompression_budget.clone(),
+                max_objects: self.object_counter.as_ref().map(|counter| counter.limit),
                 force_reconstruct: true,
                 ..LoadOptions::default()
             };
@@ -938,7 +997,7 @@ impl<'a> Reader<'a> {
             }
         }
 
-        self.check_decompression_budget()?;
+        self.check_load_limits()?;
         Ok(self.document)
     }
 
@@ -946,24 +1005,24 @@ impl<'a> Reader<'a> {
     /// objects once all standard resolution fails. With `force_reconstruct`, rebuild first, and
     /// resolve only if the scan finds no usable trailer.
     fn load_xref_and_trailer(&mut self) -> Result<(Xref, Dictionary)> {
-        self.check_decompression_budget()?;
+        self.check_load_limits()?;
         if self.force_reconstruct {
             let rebuilt = self.reconstruct_xref_and_trailer();
-            self.check_decompression_budget()?;
+            self.check_load_limits()?;
             if let Some(rebuilt) = rebuilt {
                 warn!("rebuilt the cross-reference table by scanning for indirect objects, as requested");
                 return Ok(rebuilt);
             }
         }
         let resolved = self.resolve_xref_and_trailer();
-        self.check_decompression_budget()?;
+        self.check_load_limits()?;
         match resolved {
             Ok(resolved) => Ok(resolved),
             // The scan already found nothing usable.
             Err(err) if self.force_reconstruct => Err(err),
             Err(err) => {
                 let rebuilt = self.reconstruct_xref_and_trailer();
-                self.check_decompression_budget()?;
+                self.check_load_limits()?;
                 match rebuilt {
                     Some(rebuilt) => {
                         warn!("cross-reference resolution failed ({err}); recovered by scanning for indirect objects");
@@ -1118,7 +1177,10 @@ impl<'a> Reader<'a> {
                                 }
                             }
                         }
-                        Err(error @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
+                        Err(
+                            error @ (Error::Decompress(DecompressError::MemoryLimitExceeded { .. })
+                            | Error::ObjectLimitExceeded { .. }),
+                        ) => {
                             return Err(error);
                         }
                         Err(error) => {
@@ -1210,6 +1272,12 @@ impl<'a> Reader<'a> {
         }
 
         let entries_filter_map = |(&id, entry): (&u32, &XrefEntry)| -> Result<Option<(ObjectId, Object)>> {
+            // Once the object limit is passed, every later object would fail the same way.
+            if let Some(counter) = self.object_counter()
+                && counter.exceeded()
+            {
+                return Err(counter.limit_error());
+            }
             if let XrefEntry::Normal { offset, .. } = *entry {
                 let (first_id, last_id) = offset_entries.get(&offset).copied().unwrap_or((id, id));
                 let (is_first, is_last) = (id == first_id, id == last_id);
@@ -1224,6 +1292,8 @@ impl<'a> Reader<'a> {
                 let result = self.read_object_to(offset, end, None, &mut HashSet::new());
                 let (object_id, mut object) = match result {
                     Ok(obj) => obj,
+                    // Resource limits apply even when malformed objects may be skipped.
+                    Err(e @ Error::ObjectLimitExceeded { .. }) => return Err(e),
                     Err(e) => {
                         if is_encrypted {
                             // Non-fatal even in strict mode: an encrypted object does not
@@ -1247,7 +1317,10 @@ impl<'a> Reader<'a> {
                         let obj_stream = match self.decode_object_stream(stream) {
                             Ok(obj_stream) => obj_stream,
                             // Resource limits apply even when malformed objects may be skipped.
-                            Err(e @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(e),
+                            Err(
+                                e @ (Error::Decompress(DecompressError::MemoryLimitExceeded { .. })
+                                | Error::ObjectLimitExceeded { .. }),
+                            ) => return Err(e),
                             // Not an encryption-related loss, so it obeys the same
                             // strict-mode policy as any other load error.
                             Err(e) => {

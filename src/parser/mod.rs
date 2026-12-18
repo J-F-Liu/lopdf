@@ -2,6 +2,7 @@ use super::{Dictionary, Object, ObjectId, Reader, Stream, StringFormat};
 use crate::Error;
 use crate::content::*;
 use crate::error;
+use crate::reader::ObjectCounter;
 use crate::xref::*;
 use std::collections::HashSet;
 use std::str::{self, FromStr};
@@ -307,11 +308,26 @@ fn null(input: ParserInput) -> NomResult<Object> {
     map(tag(&b"null"[..]), |_| Object::Null).parse(input)
 }
 
-fn array(depth: usize) -> impl Fn(ParserInput) -> NomResult<Vec<Object>> {
+/// The counter that a parse charges each object to, when loading sets
+/// [`crate::LoadOptions::max_objects`].
+type Budget<'b> = Option<&'b ObjectCounter>;
+
+/// Count one parsed object against `budget`, failing the whole parse once it is used up, so a
+/// long array stops growing at the limit instead of after its last element.
+fn charge<'a>(budget: Budget, input: ParserInput<'a>) -> NomResult<'a, ()> {
+    match budget {
+        Some(counter) if !counter.charge(1) => {
+            Err(nom::Err::Failure(NomError::from_error_kind(input, ErrorKind::TooLarge)))
+        }
+        _ => Ok((input, ())),
+    }
+}
+
+fn array(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResult<Vec<Object>> {
     move |input| {
         delimited(
             pair(tag(&b"["[..]), space),
-            many0(_direct_object(depth)),
+            many0(_direct_object(depth, budget)),
             tag(&b"]"[..]),
         )
         .parse(input)
@@ -319,17 +335,24 @@ fn array(depth: usize) -> impl Fn(ParserInput) -> NomResult<Vec<Object>> {
 }
 
 pub(crate) fn dictionary(input: ParserInput) -> NomResult<Dictionary> {
-    _dictionary(crate::reader::MAX_NESTING_DEPTH)(input)
+    _dictionary(crate::reader::MAX_NESTING_DEPTH, None)(input)
 }
 
-fn _dictionary(depth: usize) -> impl Fn(ParserInput) -> NomResult<Dictionary> {
-    move |input| delimited(pair(tag(&b"<<"[..]), space), inner_dictionary(depth), tag(&b">>"[..])).parse(input)
+fn _dictionary(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResult<Dictionary> {
+    move |input| {
+        delimited(
+            pair(tag(&b"<<"[..]), space),
+            inner_dictionary(depth, budget),
+            tag(&b">>"[..]),
+        )
+        .parse(input)
+    }
 }
 
-fn inner_dictionary(depth: usize) -> impl Fn(ParserInput) -> NomResult<Dictionary> {
+fn inner_dictionary(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResult<Dictionary> {
     move |input| {
         fold_many0(
-            pair(terminated(name, space), _direct_object(depth)),
+            pair(terminated(name, space), _direct_object(depth, budget)),
             Dictionary::new,
             |mut dict, (key, value)| {
                 dict.set(key, value);
@@ -356,7 +379,7 @@ pub(crate) fn dict_dup(input: ParserInput) -> NomResult<Dictionary> {
             terminated(
                 pair(
                     terminated(name, space),
-                    _direct_object(crate::reader::MAX_NESTING_DEPTH),
+                    _direct_object(crate::reader::MAX_NESTING_DEPTH, None),
                 ),
                 pair(tag(&b"def"[..]), multispace1),
             ),
@@ -469,7 +492,7 @@ fn reference(input: ParserInput) -> NomResult<Object> {
     map(terminated(object_id, tag(&b"R"[..])), Object::Reference).parse(input)
 }
 
-fn _direct_objects(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
+fn _direct_objects(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResult<Object> {
     // The first byte tells the kinds of object apart, so it selects the parsers to try.
     // An integer also matches the start of a reference or a real, so it is tried last.
     move |input| match input.first() {
@@ -479,33 +502,37 @@ fn _direct_objects(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
         Some(b'+' | b'-' | b'.') => alt((map(real, Object::Real), map(integer, Object::Integer))).parse(input),
         Some(b'/') => map(name, Object::Name).parse(input),
         Some(b'(') => map(literal_string, Object::string_literal).parse(input),
-        Some(b'<') => alt((hexadecimal_string, map(_dictionary(depth), Object::Dictionary))).parse(input),
-        Some(b'[') => map(array(depth), Object::Array).parse(input),
+        Some(b'<') => alt((hexadecimal_string, map(_dictionary(depth, budget), Object::Dictionary))).parse(input),
+        Some(b'[') => map(array(depth, budget), Object::Array).parse(input),
         _ => Err(nom::Err::Error(NomError::from_error_kind(input, ErrorKind::Alt))),
     }
 }
 
-fn _direct_object(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
+fn _direct_object(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResult<Object> {
     move |input| {
         if depth == 0 {
             return Err(nom::Err::Failure(NomError::from_error_kind(input, ErrorKind::TooLarge)));
         }
-        terminated(_direct_objects(depth - 1), space).parse(input)
+        let (rest, object) = terminated(_direct_objects(depth - 1, budget), space).parse(input)?;
+        charge(budget, input)?;
+        Ok((rest, object))
     }
 }
 
-pub fn direct_object(input: ParserInput) -> Option<Object> {
-    strip_nom(_direct_object(crate::reader::MAX_NESTING_DEPTH)(input))
+/// A direct object, counting every object it parses against `budget`.
+pub(crate) fn direct_object(input: ParserInput, budget: Budget) -> Option<Object> {
+    strip_nom(_direct_object(crate::reader::MAX_NESTING_DEPTH, budget)(input))
 }
 
 fn object<'a>(
     input: ParserInput<'a>, reader: &Reader, already_seen: &mut HashSet<ObjectId>, recover_stream_length: bool,
     recovery_bound: Option<usize>,
 ) -> NomResult<'a, Object> {
+    let budget = reader.object_counter();
     let (i, object) = if input.starts_with(b"<<") {
         // A stream starts with its dictionary: parse the dictionary once, and let the
         // keyword after it decide whether the object is a stream.
-        let (i, dict) = dictionary(input)?;
+        let (i, dict) = _dictionary(crate::reader::MAX_NESTING_DEPTH, budget)(input)?;
         match stream_keyword(i) {
             Ok((data, ())) => stream(
                 input,
@@ -519,8 +546,9 @@ fn object<'a>(
             Err(_) => (i, Object::Dictionary(dict)),
         }
     } else {
-        _direct_objects(crate::reader::MAX_NESTING_DEPTH)(input)?
+        _direct_objects(crate::reader::MAX_NESTING_DEPTH, budget)(input)?
     };
+    charge(budget, input)?;
     let (i, ()) = space(i)?;
     Ok((i, object))
 }
@@ -566,7 +594,11 @@ fn _indirect_object<'a>(
         (space, opt(tag(&b"endobj"[..])), space),
     )
     .parse(i)
-    .map_err(|_| Error::IndirectObject { offset })?;
+    .map_err(|_| match reader.object_counter() {
+        // The parse stopped at the object limit, not at malformed input.
+        Some(counter) if counter.exceeded() => counter.limit_error(),
+        _ => Error::IndirectObject { offset },
+    })?;
 
     offset_stream(&mut object, object_offset);
 
@@ -752,7 +784,7 @@ fn operand(input: ParserInput) -> NomResult<Object> {
         Some(b'/') => map(name, Object::Name).parse(input),
         Some(b'(') => map(literal_string, Object::string_literal).parse(input),
         Some(b'<') => alt((hexadecimal_string, map(dictionary, Object::Dictionary))).parse(input),
-        Some(b'[') => map(array(crate::reader::MAX_NESTING_DEPTH), Object::Array).parse(input),
+        Some(b'[') => map(array(crate::reader::MAX_NESTING_DEPTH, None), Object::Array).parse(input),
         _ => Err(nom::Err::Error(NomError::from_error_kind(input, ErrorKind::Alt))),
     }?;
     let (input, ()) = content_space(input)?;
@@ -1320,7 +1352,7 @@ startxref
             let mut input = Vec::with_capacity(depth * 2);
             input.extend(std::iter::repeat_n(b'[', depth));
             input.extend(std::iter::repeat_n(b']', depth));
-            let result = _direct_object(crate::reader::MAX_NESTING_DEPTH)(input.as_slice());
+            let result = _direct_object(crate::reader::MAX_NESTING_DEPTH, None)(input.as_slice());
             assert!(result.is_err());
         });
     }
@@ -1336,7 +1368,7 @@ startxref
             for _ in 0..depth {
                 input.extend_from_slice(b">>");
             }
-            let result = _direct_object(crate::reader::MAX_NESTING_DEPTH)(input.as_slice());
+            let result = _direct_object(crate::reader::MAX_NESTING_DEPTH, None)(input.as_slice());
             assert!(result.is_err());
         });
     }
@@ -1344,7 +1376,7 @@ startxref
     #[test]
     fn modestly_nested_array_still_parses() {
         let input = b"[[[[[1]]]]]";
-        let obj = _direct_object(crate::reader::MAX_NESTING_DEPTH)(test_span(input));
+        let obj = _direct_object(crate::reader::MAX_NESTING_DEPTH, None)(test_span(input));
         assert!(obj.is_ok());
     }
 
@@ -1464,7 +1496,7 @@ startxref
             (b"1 65536 R", Some(Object::Integer(1))),
         ] {
             assert_eq!(
-                direct_object(test_span(input)),
+                direct_object(test_span(input), None),
                 expected,
                 "{:?}",
                 String::from_utf8_lossy(input)
@@ -1493,7 +1525,7 @@ startxref
             ),
         ] {
             assert_eq!(
-                direct_object(test_span(input)),
+                direct_object(test_span(input), None),
                 Some(expected),
                 "{:?}",
                 String::from_utf8_lossy(input)
@@ -1501,7 +1533,7 @@ startxref
         }
         for input in [&b""[..], b"nul", b"True", b"R", b")", b">>", b"]", b"{", b"-", b"."] {
             assert_eq!(
-                direct_object(test_span(input)),
+                direct_object(test_span(input), None),
                 None,
                 "{:?}",
                 String::from_utf8_lossy(input)

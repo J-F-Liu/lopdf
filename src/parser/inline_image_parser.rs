@@ -22,7 +22,7 @@ fn dict_get_with_abbr<'a>(dict: &'a Dictionary, key_abbr: &[u8], key: &[u8]) -> 
 }
 
 fn inline_image(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
-    let (input, dict) = inner_dictionary(crate::reader::MAX_NESTING_DEPTH).parse(input)?;
+    let (input, dict) = inner_dictionary(crate::reader::MAX_NESTING_DEPTH, None).parse(input)?;
     let (input, _) = pair(tag(&b"ID"[..]), inline_image_data_separator).parse(input)?;
     match data_stream(input, dict.clone()) {
         Ok((after_input, mut stream)) => {

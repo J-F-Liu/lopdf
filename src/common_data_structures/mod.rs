@@ -68,7 +68,7 @@ mod test {
     #[test]
     fn spec_example1_decode() {
         let input = b"<</Key(text\\213)>>";
-        let dict = crate::parser::direct_object(input).unwrap();
+        let dict = crate::parser::direct_object(input, None).unwrap();
         let dict = dict.as_dict().unwrap();
         let actual = decode_text_string(dict.get(b"Key").unwrap()).unwrap();
         let expected = "text‰";
@@ -92,7 +92,7 @@ mod test {
     #[test]
     fn spec_example2_decode() {
         let input = b"<</Key<FEFF0442043504410442>>>";
-        let dict = crate::parser::direct_object(input).unwrap();
+        let dict = crate::parser::direct_object(input, None).unwrap();
         let dict = dict.as_dict().unwrap();
         let actual = decode_text_string(dict.get(b"Key").unwrap()).unwrap();
         // Russian for "test"
@@ -105,7 +105,7 @@ mod test {
         // Tab, line feed and carriage return decode to themselves, so a multi-line text
         // string such as a form field value keeps its line breaks.
         let input = b"<</Key(Line one\\rLine two\\nTab\\there)>>";
-        let dict = crate::parser::direct_object(input).unwrap();
+        let dict = crate::parser::direct_object(input, None).unwrap();
         let dict = dict.as_dict().unwrap();
         let actual = decode_text_string(dict.get(b"Key").unwrap()).unwrap();
         assert_eq!(actual, "Line one\rLine two\nTab\there");
@@ -123,7 +123,7 @@ mod test {
         // PDF 2.0 text strings may be UTF-8 encoded, starting with the EF BB BF byte order
         // mark, which is not part of the text.
         let input = b"<</Key<EFBBBFD182D0B5D181D182>>>";
-        let dict = crate::parser::direct_object(input).unwrap();
+        let dict = crate::parser::direct_object(input, None).unwrap();
         let dict = dict.as_dict().unwrap();
         let actual = decode_text_string(dict.get(b"Key").unwrap()).unwrap();
         // Russian for "test"
@@ -139,7 +139,7 @@ mod test {
         // UTF-16BE text uses two bytes per code unit, so an odd byte left at the end is not
         // part of the text. A hexadecimal string with an odd number of digits also ends in one.
         let input = b"<</A<FEFF004142>/B<FEFF00410>/C<FEFF41>>>";
-        let dict = crate::parser::direct_object(input).unwrap();
+        let dict = crate::parser::direct_object(input, None).unwrap();
         let dict = dict.as_dict().unwrap();
         assert_eq!(decode_text_string(dict.get(b"A").unwrap()).unwrap(), "A");
         assert_eq!(decode_text_string(dict.get(b"B").unwrap()).unwrap(), "A");
