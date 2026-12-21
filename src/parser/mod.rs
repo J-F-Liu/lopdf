@@ -76,10 +76,6 @@ fn is_direct_literal_string(c: u8) -> bool {
     !b"()\\\r\n".contains(&c)
 }
 
-fn white_space(input: ParserInput) -> NomResult<()> {
-    map(take_while(is_whitespace), |_| ()).parse(input)
-}
-
 /// White space and comments, as many as there are.
 pub(crate) fn space(mut input: ParserInput) -> NomResult<()> {
     loop {
@@ -278,37 +274,25 @@ fn literal_string(input: ParserInput) -> NomResult<Vec<u8>> {
     .parse(input)
 }
 
-#[inline]
-fn hex_digit(input: ParserInput) -> NomResult<u8> {
-    map_opt(take(1usize), |c: ParserInput| hex_value(c[0])).parse(input)
-}
-
 fn hexadecimal_string(input: ParserInput) -> NomResult<Object> {
-    map(
-        delimited(
-            tag(&b"<"[..]),
-            terminated(
-                fold_many0(
-                    preceded(white_space, hex_digit),
-                    || -> (Vec<u8>, bool) { (Vec::new(), false) },
-                    |state, c| match state {
-                        (mut out, false) => {
-                            out.push(c << 4);
-                            (out, true)
-                        }
-                        (mut out, true) => {
-                            *out.last_mut().unwrap() |= c;
-                            (out, false)
-                        }
-                    },
-                ),
-                white_space,
-            ),
-            tag(&b">"[..]),
-        ),
-        |(bytes, _)| Object::String(bytes, StringFormat::Hexadecimal),
-    )
-    .parse(input)
+    let (mut input, _) = tag(&b"<"[..]).parse(input)?;
+    let mut bytes = Vec::new();
+    let mut high = None;
+    while let Some((&c, rest)) = input.split_first() {
+        if let Some(value) = hex_value(c) {
+            match high.take() {
+                Some(high) => bytes.push(high | value),
+                None => high = Some(value << 4),
+            }
+        } else if !is_whitespace(c) {
+            break;
+        }
+        input = rest;
+    }
+    // A missing last digit reads as zero.
+    bytes.extend(high);
+    let (input, _) = tag(&b">"[..]).parse(input)?;
+    Ok((input, Object::String(bytes, StringFormat::Hexadecimal)))
 }
 
 fn boolean(input: ParserInput) -> NomResult<Object> {
@@ -757,21 +741,22 @@ fn operator(input: ParserInput) -> NomResult<String> {
 }
 
 fn operand(input: ParserInput) -> NomResult<Object> {
-    terminated(
-        alt((
-            null,
-            boolean,
-            map(real, Object::Real),
-            map(integer, Object::Integer),
-            map(name, Object::Name),
-            map(literal_string, Object::string_literal),
-            hexadecimal_string,
-            map(array(crate::reader::MAX_NESTING_DEPTH), Object::Array),
-            map(dictionary, Object::Dictionary),
-        )),
-        content_space,
-    )
-    .parse(input)
+    // The first byte selects the parsers to try, as in `_direct_objects`, but a content stream
+    // has no references.
+    let (input, object) = match input.first() {
+        Some(b'n') => null(input),
+        Some(b't' | b'f') => boolean(input),
+        Some(b'0'..=b'9' | b'+' | b'-' | b'.') => {
+            alt((map(real, Object::Real), map(integer, Object::Integer))).parse(input)
+        }
+        Some(b'/') => map(name, Object::Name).parse(input),
+        Some(b'(') => map(literal_string, Object::string_literal).parse(input),
+        Some(b'<') => alt((hexadecimal_string, map(dictionary, Object::Dictionary))).parse(input),
+        Some(b'[') => map(array(crate::reader::MAX_NESTING_DEPTH), Object::Array).parse(input),
+        _ => Err(nom::Err::Error(NomError::from_error_kind(input, ErrorKind::Alt))),
+    }?;
+    let (input, ()) = content_space(input)?;
+    Ok((input, object))
 }
 
 fn operation(input: ParserInput) -> NomResult<Operation> {
@@ -1370,6 +1355,20 @@ startxref
         let content = content_strict(data).unwrap();
         let operators: Vec<_> = content.operations.iter().map(|op| op.operator.as_str()).collect();
         assert_eq!(operators, ["BT", "Tf", "TJ", "ET", "q", "Q"]);
+    }
+
+    #[test]
+    fn content_reads_every_kind_of_operand() {
+        // `n`, `f` and `f*` start like the operands `null` and `false`.
+        let stream = b"null true false -1 +.5 /N (s) <4 1F> <</K 1>> [1 <4>] op n f f* 1 0 R";
+        let content = tstrip(_content(test_span(stream))).unwrap();
+        let operators: Vec<&str> = content.operations.iter().map(|op| op.operator.as_str()).collect();
+        assert_eq!(operators, ["op", "n", "f", "f*", "R"]);
+        assert_eq!(
+            format!("{:?}", content.operations[0].operands),
+            "[Null, true, false, -1, 0.5, /N, (s), <41f0>, <</K 1>>, [1 <40>]]"
+        );
+        assert_eq!(content.operations[4].operands.len(), 2);
     }
 
     #[test]
