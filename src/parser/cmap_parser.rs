@@ -274,7 +274,7 @@ fn bf_range_section(input: ParserInput) -> NomResult<CMapSection> {
 fn bf_range_line(input: ParserInput) -> NomResult<SourceRangeMapping> {
     let bf_range_parser = separated_pair(
         code_range_pair,
-        space0,
+        multispace0,
         alt((target_string.map(|res| vec![res]), range_target_array)),
     );
     delimited(space0, bf_range_parser, multispace1).parse(input)
@@ -282,9 +282,9 @@ fn bf_range_line(input: ParserInput) -> NomResult<SourceRangeMapping> {
 
 fn range_target_array(input: ParserInput) -> NomResult<ArrayOfTargetStrings> {
     delimited(
-        (tag(&b"["[..]), space0),
-        separated_list1(space1, target_string),
-        (space0, tag(&b"]"[..])),
+        (tag(&b"["[..]), multispace0),
+        many1(terminated(target_string, multispace0)),
+        tag(&b"]"[..]),
     )
     .parse(input)
 }
@@ -368,6 +368,24 @@ mod tests {
         let (rem, res) = bf_range_line(test_span(data)).unwrap();
         assert_eq!(rem, b"");
         assert_eq!(res, ((0x080f, 0x08ff, 2), vec![vec![0x0900, 0x0110], vec![0x08fe]]));
+    }
+
+    #[test]
+    fn parse_bfrange_line_array_compact_and_multiline() {
+        let expected = ((0x0001, 0x0003, 2), vec![vec![0x0041], vec![0x0042], vec![0x0043]]);
+        for data in [
+            &b"<0001> <0003> [<0041><0042><0043>]\n"[..],
+            b"<0001> <0003> [\n<0041>\n<0042>\n<0043>\n]\n",
+            b"<0001> <0003> [<0041> <0042>\r\n<0043>]\n",
+            b"<0001> <0003>\n[<0041> % letter A\n<0042><0043>]\n",
+        ] {
+            let (rem, res) = bf_range_line(test_span(data)).unwrap();
+            assert_eq!(rem, b"", "{:?}", String::from_utf8_lossy(data));
+            assert_eq!(res, expected, "{:?}", String::from_utf8_lossy(data));
+        }
+
+        // An empty target array stays invalid.
+        assert!(bf_range_line(test_span(b"<0001> <0001> []\n")).is_err());
     }
     #[test]
     fn parse_invalid_bfrange_line() {
