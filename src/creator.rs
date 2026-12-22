@@ -198,7 +198,18 @@ impl Document {
     /// });
     /// ```
     #[cfg(feature = "font_embedding")]
-    pub fn add_font(&mut self, font_data: FontData) -> Result<ObjectId> {
+    pub fn add_font(&mut self, mut font_data: FontData) -> Result<ObjectId> {
+        // Viewers space the text by /Widths, which is required for an embedded font.
+        if font_data.first_char.is_none()
+            && font_data.last_char.is_none()
+            && font_data.widths.is_none()
+            && let Some((first_char, widths)) = font_data.widths_from_font()
+        {
+            font_data.first_char = Some(first_char);
+            font_data.last_char = Some(first_char + widths.len() as i64 - 1);
+            font_data.widths = Some(widths);
+        }
+
         // Create embedded font stream
         let font_stream = Stream::new(
             dictionary! {
@@ -468,5 +479,45 @@ pub mod tests {
         let font_file_ref = descriptor_obj.get(b"FontFile2").unwrap().as_reference().unwrap();
         let font_stream = doc.get_object(font_file_ref).unwrap().as_stream().unwrap();
         assert_eq!(font_stream.content, font_file);
+    }
+
+    #[cfg(feature = "font_embedding")]
+    #[test]
+    fn test_add_font_takes_widths_from_font() {
+        let font_file = std::fs::read("./assets/fonts/Montserrat-Regular.ttf").unwrap();
+        let mut doc = Document::with_version("1.5");
+        let font_id = doc.add_font(FontData::new(&font_file, "MyFont".to_string())).unwrap();
+
+        let font_dict = doc.get_dictionary(font_id).unwrap();
+        assert_eq!(font_dict.get(b"FirstChar").unwrap().as_i64().unwrap(), 32);
+        assert_eq!(font_dict.get(b"LastChar").unwrap().as_i64().unwrap(), 255);
+        let widths = font_dict.get(b"Widths").unwrap().as_array().unwrap();
+        assert_eq!(widths.len(), 224);
+        let width = |code: u8| widths[usize::from(code) - 32].as_i64().unwrap();
+        // Advance widths in the font's hmtx table. 0x80 and 0xE9 are the Euro sign and e acute.
+        for (code, expected) in [(b' ', 262), (b'i', 269), (b'W', 1111), (0x80, 792), (0xE9, 604)] {
+            assert_eq!(width(code), expected, "code {code:#04x}");
+        }
+    }
+
+    #[cfg(feature = "font_embedding")]
+    #[test]
+    fn test_add_font_keeps_given_widths() {
+        let font_file = std::fs::read("./assets/fonts/Montserrat-Regular.ttf").unwrap();
+        let mut font_data = FontData::new(&font_file, "MyFont".to_string());
+        font_data
+            .set_first_char(65)
+            .set_last_char(66)
+            .set_widths(vec![500, 600]);
+        let mut doc = Document::with_version("1.5");
+        let font_id = doc.add_font(font_data).unwrap();
+
+        let font_dict = doc.get_dictionary(font_id).unwrap();
+        assert_eq!(font_dict.get(b"FirstChar").unwrap(), &Object::Integer(65));
+        assert_eq!(font_dict.get(b"LastChar").unwrap(), &Object::Integer(66));
+        assert_eq!(
+            font_dict.get(b"Widths").unwrap(),
+            &Object::Array(vec![Object::Integer(500), Object::Integer(600)])
+        );
     }
 }
