@@ -99,6 +99,27 @@ fn indirect_differences_and_base_encoding() {
 }
 
 #[test]
+fn indirect_code_and_glyph_in_differences() {
+    let (mut doc, font_id) = build_single_page_doc(
+        dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        },
+        vec![0x01, 0x02, 0x80],
+    );
+    let code_id = doc.add_object(Object::Integer(1));
+    let glyph_id = doc.add_object(Object::Name(b"A".to_vec()));
+    let encoding = dictionary! {
+        "BaseEncoding" => "WinAnsiEncoding",
+        "Differences" => vec![code_id.into(), glyph_id.into(), "B".into()],
+    };
+    doc.get_dictionary_mut(font_id).unwrap().set("Encoding", encoding);
+
+    assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "AB€");
+}
+
+#[test]
 fn indirect_non_encoding_type_is_rejected() {
     let mut doc = Document::with_version("1.5");
     let bad_type_id = doc.add_object(Object::Name(b"Font".to_vec()));
