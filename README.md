@@ -292,7 +292,7 @@ fn main() -> std::io::Result<()> {
 
     for mut doc in documents {
         let mut first = false;
-        // Resolve inheritance before renumbering can make a missing reference alias another object.
+        // Copy the inherited page attributes to each page before the page tree is replaced.
         for page_id in doc.get_pages().into_values() {
             let page = materialize_page_attributes(&doc, page_id).unwrap();
             doc.objects.insert(page_id, Object::Dictionary(page));

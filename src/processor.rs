@@ -131,7 +131,8 @@ impl Document {
         ids
     }
 
-    /// Renumber objects, normally called after delete_unused_objects.
+    /// Renumber objects, normally called after delete_unused_objects. A reference to a missing
+    /// object becomes null.
     pub fn renumber_objects(&mut self) {
         self.renumber_objects_with(1)
     }
@@ -250,7 +251,7 @@ impl Document {
                 .unwrap_or_else(|| panic!("{}", Error::ObjectIdOverflow)),
         };
 
-        for (id, new_id) in ids.into_iter().zip(starting_id..=max_id) {
+        for (&id, new_id) in ids.iter().zip(starting_id..=max_id) {
             if id.0 != new_id {
                 replace.insert(id, (new_id, id.1));
             }
@@ -272,10 +273,14 @@ impl Document {
         }
 
         let action = |object: &mut Object| {
-            if let Object::Reference(id) = object
-                && let Some(new_id) = replace.get(id)
-            {
-                *id = *new_id;
+            if let Object::Reference(id) = object {
+                if let Some(new_id) = replace.get(id) {
+                    *id = *new_id;
+                } else if ids.binary_search(id).is_err() {
+                    // A reference to a missing object means null (ISO 32000-1, 7.3.10). Its
+                    // number can belong to another object after renumbering.
+                    *object = Object::Null;
+                }
             }
         };
 

@@ -139,7 +139,7 @@ pub fn merge_documents(documents: Vec<(u32, Document)>) -> Option<Document> {
         let format = 0;
         let mut display = String::new();
 
-        // Resolve inheritance before renumbering can make a missing reference alias another object.
+        // Copy the inherited page attributes to each page before the page tree is replaced.
         for page_id in doc.get_pages().into_values() {
             let page = materialize_page_attributes(&doc, page_id).unwrap();
             doc.objects.insert(page_id, Object::Dictionary(page));
