@@ -18,6 +18,18 @@ impl Glyph {
     }
 }
 
+impl Glyph {
+    /// Read a `uniXXXX` name, which the Adobe Glyph List Specification gives to the
+    /// character with that code.
+    fn from_uni_name(name: &[u8]) -> Option<Self> {
+        let digits = std::str::from_utf8(name.strip_prefix(b"uni")?).ok()?;
+        if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(digits, 16).ok().map(Self)
+    }
+}
+
 macro_rules! glyphs {
     (
         $(
@@ -57,6 +69,7 @@ macro_rules! glyphs {
                     .binary_search_by_key(&name, |&(name, _)| name)
                     .ok()
                     .map(|i| Self(by_name[i].1))
+                    .or_else(|| Self::from_uni_name(name))
             }
         }
 
@@ -3845,5 +3858,8 @@ mod tests {
         assert_eq!(Glyph::from_name(b"EURO"), None);
         assert_eq!(Glyph::from_name(b""), None);
         assert_eq!(Glyph::from_name(b"not-a-glyph"), None);
+        assert_eq!(Glyph::from_name(b"uni20AC"), Some(Glyph(0x20ac)));
+        assert_eq!(Glyph::from_name(b"uni+0AC"), None);
+        assert_eq!(Glyph::from_name(b"uni20"), None);
     }
 }

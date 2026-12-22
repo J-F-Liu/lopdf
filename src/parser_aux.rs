@@ -1518,6 +1518,31 @@ mod tests {
         assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Jello");
     }
 
+    /// A name in `/Differences` with no known character, such as `.notdef`, does not discard
+    /// the rest of the encoding, and a `uniXXXX` name is the character with that code.
+    #[test]
+    fn extract_text_reads_differences_with_unknown_and_uni_glyph_names() {
+        use crate::Object;
+
+        let mut doc = doc_with_simple_font(b"\x01\x02 caf\xE9", None);
+        let font_id = doc
+            .objects
+            .iter()
+            .find(|(_, obj)| obj.as_dict().map(|d| d.has_type(b"Font")).unwrap_or(false))
+            .map(|(id, _)| *id)
+            .expect("font object exists");
+        let font = doc.get_object_mut(font_id).and_then(Object::as_dict_mut).unwrap();
+        font.set(
+            "Encoding",
+            dictionary! {
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => vec![0.into(), ".notdef".into(), "uni0048".into(), "i".into()],
+            },
+        );
+
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hi caf\u{e9}");
+    }
+
     /// A font dictionary without `/Type` (as some form producers write them) is still read
     /// as a font, while a dictionary that names another type is not.
     #[test]
