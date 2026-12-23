@@ -169,3 +169,64 @@ fn legacy_rc4_defaults_still_encrypt_and_decrypt() {
         assert_plain(&object);
     }
 }
+
+#[test]
+fn crypt_filter_stream_honors_omitted_and_array_decode_parms() {
+    use lopdf::encryption::crypt_filters::Rc4CryptFilter;
+
+    let doc = document();
+    let filters = BTreeMap::from([
+        (b"StdCF".to_vec(), Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>),
+        (b"AltCF".to_vec(), Arc::new(Rc4CryptFilter) as Arc<dyn CryptFilter>),
+    ]);
+    let state = EncryptionState::try_from(EncryptionVersion::V4 {
+        document: &doc,
+        encrypt_metadata: true,
+        crypt_filters: filters,
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner",
+        user_password: "",
+        permissions: Permissions::all(),
+    })
+    .unwrap();
+
+    // Omitted /DecodeParms and null entry in array /DecodeParms both default to Identity.
+    for dict in [
+        dictionary! { "Filter" => "Crypt" },
+        dictionary! {
+            "Filter" => vec!["Crypt".into(), "FlateDecode".into()],
+            "DecodeParms" => vec![dictionary! { "Name" => "Identity" }.into(), Object::Null],
+        },
+        dictionary! {
+            "Filter" => vec!["Crypt".into(), "FlateDecode".into()],
+            "DecodeParms" => vec![Object::Null, Object::Null],
+        },
+        dictionary! {
+            "Filter" => "Crypt",
+            "DecodeParms" => dictionary! { "Name" => "Identity" },
+        },
+    ] {
+        let mut object: Object = Stream::new(dict.clone(), b"plain stream".to_vec()).into();
+        encrypt_object(&state, (10, 0), &mut object).unwrap();
+        assert_eq!(object.as_stream().unwrap().content, b"plain stream", "{dict:?}");
+        decrypt_object(&state, (10, 0), &mut object).unwrap();
+        assert_eq!(object.as_stream().unwrap().content, b"plain stream", "{dict:?}");
+    }
+
+    // Array /DecodeParms selects the named crypt filter at /Crypt's position in /Filter.
+    let mut alt_obj: Object = Stream::new(
+        dictionary! {
+            "Filter" => vec!["FlateDecode".into(), "Crypt".into()],
+            "DecodeParms" => vec![Object::Null, dictionary! { "Name" => "AltCF" }.into()],
+        },
+        b"plain stream".to_vec(),
+    )
+    .into();
+    encrypt_object(&state, (10, 0), &mut alt_obj).unwrap();
+    // RC4 preserves the 12-byte length; AES-128 would pad to 32 bytes (IV + block).
+    assert_eq!(alt_obj.as_stream().unwrap().content.len(), b"plain stream".len());
+    assert_ne!(alt_obj.as_stream().unwrap().content, b"plain stream");
+    decrypt_object(&state, (10, 0), &mut alt_obj).unwrap();
+    assert_eq!(alt_obj.as_stream().unwrap().content, b"plain stream");
+}
