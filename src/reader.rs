@@ -427,13 +427,19 @@ impl ObjectCounter {
 
     /// Count `count` more parsed objects. Returns `false` once the total passes the limit.
     pub(crate) fn charge(&self, count: usize) -> bool {
-        let before = self
-            .parsed
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |parsed| {
-                Some(parsed.saturating_add(count))
-            })
-            .unwrap_or_else(|parsed| parsed);
-        before.saturating_add(count) <= self.limit
+        // A compare-exchange loop rather than `fetch_update`, which newer toolchains deprecate
+        // and whose replacement `try_update` is newer than the minimum supported Rust version.
+        let mut parsed = self.parsed.load(Ordering::Relaxed);
+        loop {
+            let total = parsed.saturating_add(count);
+            match self
+                .parsed
+                .compare_exchange_weak(parsed, total, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return total <= self.limit,
+                Err(current) => parsed = current,
+            }
+        }
     }
 
     /// How many more objects may be parsed.
