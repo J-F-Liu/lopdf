@@ -566,7 +566,7 @@ impl Dictionary {
                         Err(Error::DictKey(_)) => return Ok(base),
                         Err(err) => return Err(err),
                     };
-                    let differences = self.differences(base, differences.as_array()?)?;
+                    let differences = self.differences(doc, base, differences.as_array()?)?;
                     return Ok(Encoding::Differences(differences));
                 }
                 ref object => {
@@ -604,12 +604,13 @@ impl Dictionary {
         }
     }
 
-    fn differences<'a>(&'a self, base: Encoding<'a>, array: &[Object]) -> Result<Differences<'a>> {
+    fn differences<'a>(&'a self, doc: &Document, base: Encoding<'a>, array: &[Object]) -> Result<Differences<'a>> {
         let mut map = IndexMap::new();
         let mut inverse = IndexMap::new();
         let mut current_code = 0;
 
         for obj in array {
+            let (_, obj) = doc.dereference(obj)?;
             match *obj {
                 Object::Integer(code) => {
                     if !(0..=255).contains(&code) {
