@@ -269,7 +269,7 @@ mod tests {
         let mut next = None;
         for (title, _) in titles.iter().rev() {
             let mut item = dictionary! {
-                "Title" => crate::parser::direct_object(title).unwrap(),
+                "Title" => crate::parser::direct_object(title, None).unwrap(),
                 "Parent" => outlines_id,
                 "Dest" => vec![page_id.into(), "Fit".into()],
             };

@@ -63,6 +63,18 @@ pub struct LoadOptions {
     /// Cloning a configured budget shares the allowance across related loads.
     /// Defaults to `None` (only the per-stream limit applies).
     pub decompression_budget: Option<DecompressionBudget>,
+    /// Maximum number of objects that loading may parse.
+    ///
+    /// The byte limits above do not bound how many objects those bytes hold: 64 MiB
+    /// of `0 ` stays within [`DEFAULT_MAX_DECOMPRESSED_SIZE`] but parses into about
+    /// 31 million integers, each far larger in memory than the two bytes it came from.
+    /// This counts every object parsed while loading, including each array element,
+    /// dictionary value and object stream member, and fails with
+    /// [`crate::Error::ObjectLimitExceeded`] once the count passes the limit. An object
+    /// read twice, such as an indirect `/Length`, counts twice.
+    ///
+    /// Defaults to `None` (no limit). Set it when loading PDFs from an untrusted source.
+    pub max_objects: Option<usize>,
     /// When `true`, rebuild the cross-reference table by scanning the file for indirect
     /// objects instead of reading it as written, as lenient loading does when the
     /// cross-reference data cannot be read. Use it for a file whose cross-reference data
@@ -82,6 +94,7 @@ impl Default for LoadOptions {
             strict: false,
             max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
             decompression_budget: None,
+            max_objects: None,
             force_reconstruct: false,
         }
     }
@@ -95,6 +108,7 @@ impl std::fmt::Debug for LoadOptions {
             .field("strict", &self.strict)
             .field("max_decompressed_size", &self.max_decompressed_size)
             .field("decompression_budget", &self.decompression_budget)
+            .field("max_objects", &self.max_objects)
             .field("force_reconstruct", &self.force_reconstruct)
             .finish()
     }
@@ -123,6 +137,16 @@ impl LoadOptions {
     pub fn with_max_decompressed_size(max_decompressed_size: usize) -> Self {
         Self {
             max_decompressed_size: Some(max_decompressed_size),
+            ..Default::default()
+        }
+    }
+
+    /// Create options that bound how many objects loading may parse, to defend
+    /// against small PDFs that expand into millions of objects.
+    /// See [`LoadOptions::max_objects`].
+    pub fn with_max_objects(max_objects: usize) -> Self {
+        Self {
+            max_objects: Some(max_objects),
             ..Default::default()
         }
     }
