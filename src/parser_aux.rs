@@ -302,7 +302,7 @@ impl Document {
                         .as_name()?;
                     current_encoding = encodings.get(current_font);
                 }
-                "Tj" | "TJ" => match current_encoding {
+                "Tj" | "TJ" | "'" | "\"" => match current_encoding {
                     Some(encoding) => {
                         try_to_replace_encoded_text(operation, encoding, text, other_text, default_str.unwrap_or(""))?
                     }
@@ -347,7 +347,7 @@ impl Document {
                         .as_name()?;
                     current_encoding = encodings.get(current_font);
                 }
-                "Tj" | "TJ" => {
+                "Tj" | "TJ" | "'" | "\"" => {
                     if let Some(encoding) = current_encoding {
                         replacement_count += replace_partial_in_operation(
                             operation,
@@ -1164,6 +1164,31 @@ mod tests {
 
         let extracted_text = doc.extract_text(&[1]).unwrap();
         assert!(extracted_text.contains("Hi World! Hi Universe!"));
+    }
+
+    /// `'` and `"` show a string as `Tj` does (ISO 32000-1, 9.4.3), so both replace methods
+    /// change their text too.
+    #[test]
+    fn replace_text_changes_text_shown_with_the_quote_operators() {
+        use crate::Object;
+        use crate::content::Operation;
+        use crate::creator::tests::create_document_with_operations;
+
+        let mut doc = create_document_with_operations(vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("'", vec![Object::string_literal("first")]),
+            Operation::new("\"", vec![0.into(), 0.into(), Object::string_literal("second")]),
+            Operation::new("ET", vec![]),
+        ]);
+
+        doc.replace_text(1, "first", "one", None).unwrap();
+        assert_eq!(doc.replace_partial_text(1, "second", "two", None).unwrap(), 1);
+        assert_eq!(doc.replace_partial_text(1, "one", "1st", None).unwrap(), 1);
+        doc.replace_text(1, "two", "2nd", None).unwrap();
+
+        let text = doc.extract_text(&[1]).unwrap();
+        assert!(text.contains("1st\n2nd"), "{text:?}");
     }
 
     /// PDF 1.7 / ISO 32000-1 §9.4.3 — `'` is equivalent to `T* Tj`:
