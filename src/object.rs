@@ -619,14 +619,12 @@ impl Dictionary {
                     current_code = code as u8;
                 }
                 Object::Name(ref name) => {
-                    let Some(glyph) = Glyph::from_name(name) else {
-                        return Err(Error::InvalidEncodingDifferenceGlyph {
-                            name: String::from_utf8_lossy(name).into_owned(),
-                        });
-                    };
-
-                    map.insert(current_code, glyph);
-                    inverse.insert(glyph, current_code);
+                    // A name with no known character, such as `.notdef`, leaves its code to
+                    // the base encoding. The other codes keep theirs.
+                    if let Some(glyph) = Glyph::from_name(name) {
+                        map.insert(current_code, glyph);
+                        inverse.insert(glyph, current_code);
+                    }
                     current_code = current_code.wrapping_add(1);
                 }
                 _ => {
