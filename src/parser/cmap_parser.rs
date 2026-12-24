@@ -3,9 +3,10 @@ use crate::parser::{NomResult, ParserInput, comment, dict_dup, dictionary, eol, 
 use nom::Parser;
 use nom::branch::alt;
 pub use nom::bytes::complete::tag;
+use nom::bytes::complete::take_till1;
 use nom::combinator::{map, opt};
 use nom::error::ParseError;
-use nom::multi::{fold_many_m_n, fold_many0, fold_many1, many_m_n, many0, many1, separated_list1};
+use nom::multi::{fold_many_m_n, fold_many0, fold_many1, many_m_n, many_till, many0, many1, separated_list1};
 use nom::sequence::{pair, preceded, separated_pair, terminated};
 use nom::{character::complete::digit1, sequence::delimited};
 
@@ -123,14 +124,11 @@ fn cid_system_info(input: ParserInput) -> NomResult<()> {
 }
 
 fn cmap_name(input: ParserInput) -> NomResult<()> {
-    (
-        tag(&b"/CMapName"[..]),
-        space0,
-        name,
-        space1,
-        tag(&b"def"[..]),
-        multispace1,
-    )
+    // xdvipdfmx can name a CMap after the path of its font file, `//usr/...`, which is not
+    // one name and can contain spaces. The name maps nothing, so skip the rest of it.
+    let rest_of_name = preceded(space0, take_till1(|byte| b" \t\r\n".contains(&byte)));
+    let def = (space1, tag(&b"def"[..]), multispace1);
+    (tag(&b"/CMapName"[..]), space0, name, many_till(rest_of_name, def))
         .parse(input)
         .map(|(i, _)| (i, ()))
 }
@@ -548,6 +546,24 @@ end
             b"/CMapName /Adobe-UCS-0 def\n",
         ] {
             assert!(cmap_name(test_span(name)).is_ok())
+        }
+    }
+
+    /// The names that xdvipdfmx writes for a font that it loads from a file.
+    #[test]
+    fn parse_cmap_with_a_file_path_as_name() {
+        for name in [
+            "//usr/local/texlive/2008/texmf-dist/fonts/opentype/public/lm/lmroman12-bold.otf,000-UTF16",
+            "//Library/Fonts/Times New Roman.ttf,000-UTF16",
+            "/C:/Windows/Fonts/arial.ttf,000-UTF16",
+        ] {
+            let data = format!(
+                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName {name} def\n\
+                 /CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                 1 beginbfchar\n<0003> <0041>\nendbfchar\nendcmap\n"
+            );
+            let (_, sections) = cmap_stream(test_span(data.as_bytes())).expect(name);
+            assert!(sections.contains(&CMapSection::BfChar(vec![((0x0003, 2), vec![0x0041])])));
         }
     }
 
