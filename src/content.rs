@@ -55,9 +55,8 @@ impl<Operations: AsRef<[Operation]>> Content<Operations> {
 fn encode_inline_image(buffer: &mut Vec<u8>, image: &Stream) -> Result<()> {
     buffer.write_all(b"BI")?;
     for (key, value) in &image.dict {
-        // Readers find the end of the data from the image size, and `Stream::new` adds a
-        // Length the source dictionary did not have.
-        if key == b"Length" {
+        // Inline image length comes from its dimensions or filter, not `/Length` or `/L`.
+        if key == b"Length" || key == b"L" {
             continue;
         }
         buffer.write_all(b" ")?;

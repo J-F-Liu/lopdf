@@ -86,16 +86,24 @@ pub struct FontData {
 impl FontData {
     /// Create a new `FontData` instance by parsing the provided TTF file.
     /// The TTF file is expected to be in bytes.
+    /// For untrusted or possibly invalid font bytes, prefer [`Self::try_new`].
     ///
     /// # Panics
     ///
     /// Panics if `font_file` is not a font that can be parsed.
     pub fn new(font_file: &[u8], font_name: String) -> Self {
+        Self::try_new(font_file, font_name).expect("Failed to parse font file")
+    }
+
+    /// Parse `font_file` into `FontData`, returning an error instead of panicking when the
+    /// font cannot be parsed.
+    pub fn try_new(font_file: &[u8], font_name: String) -> crate::Result<Self> {
         use skrifa::MetadataProvider;
         use skrifa::instance::{LocationRef, Size};
 
         // Parse the TTF file using the skrifa crate
-        let font = skrifa::FontRef::new(font_file).expect("Failed to parse font file");
+        let font = skrifa::FontRef::new(font_file)
+            .map_err(|err| crate::Error::InvalidStream(format!("failed to parse font file: {err}")))?;
 
         // Extract font metadata: skrifa also exposes ascent, descent, cap height, italic angle, stemV.
         let metrics = font.metrics(Size::unscaled(), LocationRef::default());
@@ -111,7 +119,7 @@ impl FontData {
         let bbox_width = font_bbox.x_max - font_bbox.x_min;
         let stem_v = (bbox_width as f64 * 0.13).round() as i64;
 
-        Self {
+        Ok(Self {
             font_name,
             flags,
             font_bbox: (
@@ -130,7 +138,7 @@ impl FontData {
             last_char: None,
             widths: None,
             font: font_file.to_vec(),
-        }
+        })
     }
 
     pub fn set_flags(&mut self, flags: i64) -> &mut Self {

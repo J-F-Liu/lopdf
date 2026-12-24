@@ -118,7 +118,7 @@ macro_rules! aes_cbc_crypt_filter {
                 // Populate the initialization vector from the operating system's RNG rather than a
                 // userspace generator, which would repeat its output in a forked child process.
                 let mut iv = [0u8; 16];
-                getrandom::fill(&mut iv).expect("OS random number generator failed");
+                getrandom::fill(&mut iv)?;
 
                 // Combine the IV and the plaintext.
                 ciphertext.extend_from_slice(&iv);

@@ -154,3 +154,27 @@ fn encode_writes_back_inline_images_whose_length_is_not_resolved() {
         assert_eq!(&image.content[..], &data[data.len() - 7..data.len() - 5]);
     }
 }
+
+#[test]
+fn encode_does_not_keep_a_stale_abbreviated_length_on_inline_images() {
+    // Both the `/L`-resolved path and the `EI` fallback path must drop the source `/L`
+    // rather than emitting it alongside data of a different length.
+    for data in [
+        &b"q BI /W 4 /H 1 /BPC 8 /CS /CS0 /L 1 ID abcd\nEI Q"[..],
+        b"q BI /W 4 /H 1 /BPC 8 /CS /DeviceGray /L 4 ID abcd\nEI Q",
+    ] {
+        let content = Content::decode(data).unwrap();
+        let image = content.operations[1].operands[0].as_stream().unwrap();
+        assert_eq!(image.content, b"abcd");
+        assert!(image.dict.get(b"L").is_err(), "stale /L kept: {:?}", image.dict);
+
+        let encoded = content.encode().unwrap();
+        let text = String::from_utf8_lossy(&encoded);
+        assert!(!text.contains("/L "), "stale /L written: {text}");
+        assert!(!text.contains("/Length "), "Length written into inline image: {text}");
+
+        let decoded = Content::decode(&encoded).unwrap();
+        let image = decoded.operations[1].operands[0].as_stream().unwrap();
+        assert_eq!(image.content, b"abcd");
+    }
+}

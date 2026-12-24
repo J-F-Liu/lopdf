@@ -6,7 +6,6 @@ use crate::xobject::PdfImage;
 use crate::xref::{Xref, XrefEntry, XrefRecovery, XrefType};
 use crate::{DecompressError, Error, Linearization, ObjectStream, Result, Stream};
 use log::debug;
-use std::cmp::max;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str;
 use std::sync::Arc;
@@ -1113,34 +1112,9 @@ impl Iterator for PageTreeIter<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let kids = self.kids.unwrap_or(&[]);
-
-        let nb_pages: usize = kids
-            .iter()
-            .chain(self.stack.iter().flat_map(|k| k.iter()))
-            .map(|kid| {
-                if let Ok(dict) = kid.as_reference().and_then(|id| self.doc.get_dictionary(id)) {
-                    if let Ok(b"Pages") = dict.get_type() {
-                        let count = dict.get_deref(b"Count", self.doc).and_then(Object::as_i64).unwrap_or(0);
-                        // Don't let page count go backwards in case of an invalid document.
-                        max(0, count) as usize
-                    } else {
-                        1
-                    }
-                } else {
-                    1
-                }
-            })
-            .fold(0usize, usize::saturating_add)
-            // A `/Count` is the file's own claim, and a collection reserves room
-            // for the lower bound: a claim of 2^58 pages aborts on that
-            // allocation. The walk yields at most `iter_limit` kids, so the
-            // claim is clamped to that.
-            .min(self.iter_limit);
-
-        // The claim may be wrong either way, so it is only the lower bound. Each
-        // kid yielded spends one `iter_limit`, so that is the most still to come.
-        (nb_pages, Some(self.iter_limit))
+        // `/Count` is an untrusted claim, so report no lower bound. Each yielded
+        // item spends at least one `iter_limit`, bounding what remains.
+        (0, Some(self.iter_limit))
     }
 }
 

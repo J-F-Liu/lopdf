@@ -32,6 +32,20 @@ fn initial_capacity(input_len: usize, limit: Option<usize>) -> usize {
     }
 }
 
+/// A filter layer's output, or its error paired with the bytes emitted before failing.
+type FilterResult = std::result::Result<Vec<u8>, (Error, usize)>;
+
+fn decode_layer(capacity: usize, decode: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> FilterResult {
+    let mut output = Vec::with_capacity(capacity);
+    match decode(&mut output) {
+        Ok(()) => Ok(output),
+        Err(err) => {
+            let produced = output.len();
+            Err((err, produced))
+        }
+    }
+}
+
 /// Deflate `content` into a zlib stream. `level` follows the usual 0-9 zlib
 /// scale, which object streams map from their 0-6 builder setting.
 pub(crate) fn zlib_compress(content: &[u8], level: u32) -> Result<Vec<u8>> {
@@ -421,11 +435,19 @@ impl Dictionary {
         // `/Type /Font` is required (ISO 32000-1, 9.6.2), but some producers leave it out
         // of the fonts in a page's `/Font` resources. Reject only a dictionary that names
         // another type.
-        if self.get(b"Type").is_ok() && !self.has_type(b"Font") {
-            return Err(Error::DictType {
-                expected: "Font",
-                found: String::from_utf8_lossy(self.get_type().unwrap_or(b"None")).to_string(),
-            });
+        match self.get_deref(b"Type", doc) {
+            Ok(obj) if !matches!(obj.as_name(), Ok(b"Font")) => {
+                let found = obj.as_name().map_or_else(
+                    |_| obj.enum_variant().to_string(),
+                    |name| String::from_utf8_lossy(name).into_owned(),
+                );
+                return Err(Error::DictType {
+                    expected: "Font",
+                    found,
+                });
+            }
+            Ok(_) | Err(Error::DictKey(_)) => {}
+            Err(err) => return Err(err),
         }
 
         // Not yet handled: TrueType cmap tables; DescendantFonts in CID-Keyed fonts;
@@ -876,7 +898,7 @@ impl Stream {
     }
 
     pub fn get_plain_content(&self) -> Result<Vec<u8>> {
-        self.plain_content(None)
+        self.decode_filters(None)
     }
 
     /// Bomb-safe counterpart to [`Stream::get_plain_content`]: decode the stream,
@@ -884,21 +906,7 @@ impl Stream {
     /// would exceed `max_output` bytes. An uncompressed stream whose raw content
     /// already exceeds the limit is rejected too.
     pub fn get_plain_content_with_limit(&self, max_output: usize) -> Result<Vec<u8>> {
-        self.plain_content(Some(max_output))
-    }
-
-    /// Shared implementation of [`Stream::get_plain_content`] and its bounded
-    /// counterpart: an unfiltered stream returns its raw bytes, a filtered one
-    /// goes through the decoder chain. Either way the limit is honored, which
-    /// for an unfiltered stream means bounding the raw content.
-    fn plain_content(&self, limit: Option<usize>) -> Result<Vec<u8>> {
-        match self.filters() {
-            Ok(filters) if !filters.is_empty() => self.decode_filters(limit),
-            _ => {
-                reject_over_limit(self.content.len(), limit)?;
-                Ok(self.content.clone())
-            }
-        }
+        self.decode_filters(Some(max_output))
     }
 
     pub fn compress(&mut self) -> Result<()> {
@@ -956,10 +964,14 @@ impl Stream {
         Ok(data.len())
     }
 
-    /// Shared decoder for [`Stream::decompressed_content`] and its bounded
-    /// variants. `limit` is `None` to decode without a size limit, or
-    /// `Some(max)` to cap the decoded output at `max` bytes per filter layer.
+    /// Decode all filter layers, bounding each layer to `limit` bytes when given.
     fn decode_filters(&self, limit: Option<usize>) -> Result<Vec<u8>> {
+        self.decode_filters_tracked(limit, &mut 0)
+    }
+
+    /// Like `decode_filters`, also adding emitted layer bytes to `produced` so callers
+    /// can charge a shared budget even when decoding fails partway through.
+    pub(crate) fn decode_filters_tracked(&self, limit: Option<usize>, produced: &mut usize) -> Result<Vec<u8>> {
         let decode_params = self.dict.get(b"DecodeParms").ok();
         let filters = match self.filters() {
             Ok(filters) if !filters.is_empty() => filters,
@@ -982,38 +994,56 @@ impl Stream {
         let mut input = self.content.as_slice();
         let mut output = vec![];
 
+        // A nonconforming dict-form DecodeParms on a chain belongs to the innermost
+        // filter that reads parameters, not to an outer filter's output.
+        let dict_params_index = match decode_params {
+            Some(Object::Dictionary(_)) => filters
+                .iter()
+                .rposition(|f| matches!(*f, b"FlateDecode" | b"Fl" | b"LZWDecode" | b"LZW" | b"BrotliDecode")),
+            _ => None,
+        };
+
         // Filters are in decoding order.
         for (index, filter) in filters.into_iter().enumerate() {
             let params = match decode_params {
                 Some(Object::Array(params)) => params.get(index).and_then(|param| param.as_dict().ok()),
-                Some(Object::Dictionary(params)) => Some(params),
+                Some(Object::Dictionary(params)) if dict_params_index == Some(index) => Some(params),
                 _ => None,
             };
-            output = match filter {
-                b"FlateDecode" | b"Fl" => Self::decompress_zlib(input, params, limit)?,
-                b"BrotliDecode" => Self::decompress_brotli(input, params, limit)?,
-                b"LZWDecode" | b"LZW" => Self::decompress_lzw(input, params, limit)?,
-                b"ASCII85Decode" | b"A85" => Self::decode_ascii85(input, limit)?,
-                b"ASCIIHexDecode" | b"AHx" => Self::decode_ascii_hex(input, limit)?,
-                b"RunLengthDecode" | b"RL" => Self::decode_run_length(input, limit)?,
+            let layer = match filter {
+                b"FlateDecode" | b"Fl" => Self::decompress_zlib_layer(input, params, limit),
+                b"BrotliDecode" => Self::decompress_brotli_layer(input, params, limit),
+                b"LZWDecode" | b"LZW" => Self::decompress_lzw_layer(input, params, limit),
+                b"ASCII85Decode" | b"A85" => Self::decode_ascii85_layer(input, limit),
+                b"ASCIIHexDecode" | b"AHx" => Self::decode_ascii_hex_layer(input, limit),
+                b"RunLengthDecode" | b"RL" => Self::decode_run_length_layer(input, limit),
                 _ => return Err(Error::Unimplemented("decompression algorithms")),
             };
-            reject_over_limit(output.len(), limit)?;
+            // Some filters emit a final partial group/run without a following limit check.
+            let layer = layer.and_then(|data| {
+                let size = data.len();
+                reject_over_limit(size, limit).map(|()| data).map_err(|err| (err, size))
+            });
+            let layer_output = layer.map_err(|(err, size)| {
+                *produced = produced.saturating_add(size);
+                err
+            })?;
+            *produced = produced.saturating_add(layer_output.len());
+            output = layer_output;
             input = &output;
         }
         Ok(output)
     }
 
-    fn decompress_brotli(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> Result<Vec<u8>> {
+    fn decompress_brotli_layer(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> FilterResult {
         use brotli_decompressor::Decompressor;
 
-        // Unlike the Flate path there is no raw-deflate fallback, so a corrupt stream
-        // fails hard instead of yielding partial output. Intentional for a new filter.
-        let mut output = Vec::with_capacity(initial_capacity(input.len(), limit));
-        Self::read_capped(Decompressor::new(input, 4096), &mut output, limit)
-            .map_err(|err| Error::InvalidStream(format!("Brotli decompression failed: {err}")))?;
-        reject_over_limit(output.len(), limit)?;
-        Self::decompress_predictor(output, params, limit)
+        let output = decode_layer(initial_capacity(input.len(), limit), |output| {
+            Self::read_capped(Decompressor::new(input, 4096), output, limit)
+                .map_err(|err| Error::InvalidStream(format!("Brotli decompression failed: {err}")))?;
+            reject_over_limit(output.len(), limit)
+        })?;
+        Self::apply_predictor(output, params, limit)
     }
 
     /// Read `reader` to end, appending to `output`. When `limit` is `Some(max)`,
@@ -1034,183 +1064,205 @@ impl Stream {
         }
     }
 
-    fn decompress_lzw(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> Result<Vec<u8>> {
+    fn decompress_lzw_layer(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> FilterResult {
         use weezl::{BitOrder, decode::Decoder};
         const MIN_BITS: u8 = 9;
 
         let early_change = params
             .and_then(|p| p.get(b"EarlyChange").ok())
             .and_then(|p| Object::as_i64(p).ok())
-            .map(|v| v != 0)
-            .unwrap_or(true);
-
+            .is_none_or(|v| v != 0);
         let mut decoder = if early_change {
             Decoder::with_tiff_size_switch(BitOrder::Msb, MIN_BITS - 1)
         } else {
             Decoder::new(BitOrder::Msb, MIN_BITS - 1)
         };
 
-        let output = Self::decompress_lzw_loop(input, &mut decoder, limit);
-        reject_over_limit(output.len(), limit)?;
-        Self::decompress_predictor(output, params, limit)
-    }
-
-    fn decompress_lzw_loop(input: &[u8], decoder: &mut weezl::decode::Decoder, limit: Option<usize>) -> Vec<u8> {
-        let mut output = vec![];
-
-        // With a limit, decode through a writer that stops accepting bytes at `max + 1`, so a
-        // bomb never allocates its full output; the caller rejects it via the `> max` check.
-        let status = match limit {
-            Some(max) => {
-                let mut sink = LimitedWriter::new(&mut output, max.saturating_add(1));
-                decoder.into_stream(&mut sink).decode_all(input).status
+        let output = decode_layer(0, |output| {
+            let status = match limit {
+                Some(max) => {
+                    decoder
+                        .into_stream(&mut LimitedWriter::new(&mut *output, max.saturating_add(1)))
+                        .decode_all(input)
+                        .status
+                }
+                None => decoder.into_stream(&mut *output).decode_all(input).status,
+            };
+            if let Err(err) = status {
+                warn!("{err}");
             }
-            None => decoder.into_stream(&mut output).decode_all(input).status,
-        };
-        if let Err(err) = status {
-            warn!("{err}");
-        }
-
-        output
+            reject_over_limit(output.len(), limit)
+        })?;
+        Self::apply_predictor(output, params, limit)
     }
 
+    #[cfg(test)]
     fn decompress_zlib(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> Result<Vec<u8>> {
+        Self::decompress_zlib_layer(input, params, limit).map_err(|(err, _)| err)
+    }
+
+    fn decompress_zlib_layer(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> FilterResult {
         use flate2::read::ZlibDecoder;
 
-        // Reserve a starting capacity, but never pre-allocate beyond the limit so
-        // a bomb cannot force a huge allocation up front.
-        let mut output = Vec::with_capacity(initial_capacity(input.len(), limit));
-
-        if !input.is_empty()
-            && let Err(err) = Self::read_capped(ZlibDecoder::new(input), &mut output, limit)
-        {
-            warn!("{err}");
-            // Zlib failed (e.g. a corrupt adler32 in encrypted PDFs); retry as raw deflate.
-            if output.is_empty() && input.len() > 2 {
-                use flate2::read::DeflateDecoder;
-                if let Err(raw_err) = Self::read_capped(DeflateDecoder::new(&input[2..]), &mut output, limit) {
-                    warn!("raw deflate fallback also failed: {raw_err}");
+        let output = decode_layer(initial_capacity(input.len(), limit), |output| {
+            if !input.is_empty()
+                && let Err(err) = Self::read_capped(ZlibDecoder::new(input), output, limit)
+            {
+                warn!("{err}");
+                // Retry raw deflate when zlib framing/checksum fails (e.g. encrypted PDFs).
+                if output.is_empty() && input.len() > 2 {
+                    use flate2::read::DeflateDecoder;
+                    if let Err(raw_err) = Self::read_capped(DeflateDecoder::new(&input[2..]), output, limit) {
+                        warn!("raw deflate fallback also failed: {raw_err}");
+                    }
                 }
             }
-        }
-        reject_over_limit(output.len(), limit)?;
-        Self::decompress_predictor(output, params, limit)
+            reject_over_limit(output.len(), limit)
+        })?;
+        Self::apply_predictor(output, params, limit)
     }
 
+    #[cfg(test)]
     fn decode_ascii85(input: &[u8], limit: Option<usize>) -> Result<Vec<u8>> {
-        let mut output = vec![];
-        let mut buffer: u32 = 0;
-        let mut count = 0;
-        // Check for EOD marker
-        let input_no_eod = if input.len() >= 2 && &input[input.len() - 2..] == b"~>" {
-            &input[..input.len() - 2]
-        } else {
-            log::warn!("ASCII85 stream is missing its EOD marker");
-            input
-        };
-        for &ch in input_no_eod {
-            // ASCII85 amplifies up to 4x (each `z` is four zero bytes), so bound the output
-            // here; each iteration adds at most 4 bytes, so it never exceeds max + 4.
-            reject_over_limit(output.len(), limit)?;
-            if ch == b'z' {
-                if count != 0 {
-                    return Err(DecompressError::Ascii85("z character is not allowed in the middle of a group").into());
+        Self::decode_ascii85_layer(input, limit).map_err(|(err, _)| err)
+    }
+
+    fn decode_ascii85_layer(input: &[u8], limit: Option<usize>) -> FilterResult {
+        decode_layer(0, |output| {
+            let mut buffer: u32 = 0;
+            let mut count = 0;
+            // Check for EOD marker
+            let input_no_eod = if input.len() >= 2 && &input[input.len() - 2..] == b"~>" {
+                &input[..input.len() - 2]
+            } else {
+                log::warn!("ASCII85 stream is missing its EOD marker");
+                input
+            };
+            for &ch in input_no_eod {
+                // ASCII85 amplifies up to 4x (each `z` is four zero bytes), so bound the output
+                // here; each iteration adds at most 4 bytes, so it never exceeds max + 4.
+                reject_over_limit(output.len(), limit)?;
+                if ch == b'z' {
+                    if count != 0 {
+                        return Err(
+                            DecompressError::Ascii85("z character is not allowed in the middle of a group").into(),
+                        );
+                    }
+                    output.extend_from_slice(&[0, 0, 0, 0]);
+                    continue;
                 }
-                output.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
 
-            if ch.is_ascii_whitespace() {
-                continue;
-            }
+                if ch.is_ascii_whitespace() {
+                    continue;
+                }
 
-            if !(b'!'..=b'u').contains(&ch) {
-                break;
-            }
-            // A group must encode a value below 2^32. Both the multiply and the add can carry
-            // past u32::MAX, so guard both.
-            buffer = buffer
-                .checked_mul(85)
-                .and_then(|b| b.checked_add((ch - b'!') as u32))
-                .ok_or(DecompressError::Ascii85("group value out of range"))?;
-            count += 1;
-
-            if count == 5 {
-                output.extend_from_slice(&buffer.to_be_bytes());
-                buffer = 0;
-                count = 0;
-            }
-        }
-
-        if count > 0 {
-            for _ in count..5 {
+                if !(b'!'..=b'u').contains(&ch) {
+                    break;
+                }
+                // A group must encode a value below 2^32. Both the multiply and the add can carry
+                // past u32::MAX, so guard both.
                 buffer = buffer
                     .checked_mul(85)
-                    .and_then(|b| b.checked_add(84))
+                    .and_then(|b| b.checked_add((ch - b'!') as u32))
                     .ok_or(DecompressError::Ascii85("group value out of range"))?;
+                count += 1;
+
+                if count == 5 {
+                    output.extend_from_slice(&buffer.to_be_bytes());
+                    buffer = 0;
+                    count = 0;
+                }
             }
 
-            let bytes = buffer.to_be_bytes();
-            output.extend_from_slice(&bytes[..count - 1]);
-        }
+            if count > 0 {
+                for _ in count..5 {
+                    buffer = buffer
+                        .checked_mul(85)
+                        .and_then(|b| b.checked_add(84))
+                        .ok_or(DecompressError::Ascii85("group value out of range"))?;
+                }
 
-        Ok(output)
+                let bytes = buffer.to_be_bytes();
+                output.extend_from_slice(&bytes[..count - 1]);
+            }
+
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    fn decode_ascii_hex(input: &[u8], limit: Option<usize>) -> Result<Vec<u8>> {
+        Self::decode_ascii_hex_layer(input, limit).map_err(|(err, _)| err)
     }
 
     /// ASCIIHexDecode (PDF 32000-1:2008, 7.4.2): each byte is two hexadecimal
     /// digits, ASCII whitespace is ignored, and `>` ends the data. A final odd
     /// digit is treated as if followed by `0`; any other non-hex byte is an error.
-    fn decode_ascii_hex(input: &[u8], limit: Option<usize>) -> Result<Vec<u8>> {
-        let mut output = vec![];
-        let mut high: Option<u8> = None;
-        for &ch in input {
-            reject_over_limit(output.len(), limit)?;
-            if ch == b'>' {
-                break;
+    fn decode_ascii_hex_layer(input: &[u8], limit: Option<usize>) -> FilterResult {
+        decode_layer(0, |output| {
+            let mut high: Option<u8> = None;
+            for &ch in input {
+                reject_over_limit(output.len(), limit)?;
+                if ch == b'>' {
+                    break;
+                }
+                if ch.is_ascii_whitespace() {
+                    continue;
+                }
+                let nibble = (ch as char)
+                    .to_digit(16)
+                    .ok_or(DecompressError::AsciiHex("invalid hexadecimal character"))?
+                    as u8;
+                match high.take() {
+                    Some(h) => output.push((h << 4) | nibble),
+                    None => high = Some(nibble),
+                }
             }
-            if ch.is_ascii_whitespace() {
-                continue;
+            if let Some(h) = high {
+                output.push(h << 4);
             }
-            let nibble = (ch as char)
-                .to_digit(16)
-                .ok_or(DecompressError::AsciiHex("invalid hexadecimal character"))? as u8;
-            match high.take() {
-                Some(h) => output.push((h << 4) | nibble),
-                None => high = Some(nibble),
-            }
-        }
-        if let Some(h) = high {
-            output.push(h << 4);
-        }
-        Ok(output)
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    fn decode_run_length(input: &[u8], limit: Option<usize>) -> Result<Vec<u8>> {
+        Self::decode_run_length_layer(input, limit).map_err(|(err, _)| err)
     }
 
     /// RunLengthDecode (PDF 32000-1:2008, 7.4.5): a length byte `l` where
     /// `0..=127` copies the next `l + 1` bytes literally, `129..=255` repeats the
     /// next byte `257 - l` times, and `128` marks the end of data. A stream that
     /// ends mid-run is decoded best-effort rather than treated as fatal.
-    fn decode_run_length(input: &[u8], limit: Option<usize>) -> Result<Vec<u8>> {
-        let mut output = vec![];
-        let mut i = 0;
-        while i < input.len() {
-            reject_over_limit(output.len(), limit)?;
-            let length = input[i];
-            i += 1;
-            match length {
-                128 => break,
-                0..=127 => {
-                    let end = (i + length as usize + 1).min(input.len());
-                    output.extend_from_slice(&input[i..end]);
-                    i = end;
-                }
-                _ => {
-                    let Some(&byte) = input.get(i) else { break };
-                    output.resize(output.len() + (257 - length as usize), byte);
-                    i += 1;
+    fn decode_run_length_layer(input: &[u8], limit: Option<usize>) -> FilterResult {
+        decode_layer(0, |output| {
+            let mut i = 0;
+            while i < input.len() {
+                reject_over_limit(output.len(), limit)?;
+                let length = input[i];
+                i += 1;
+                match length {
+                    128 => break,
+                    0..=127 => {
+                        let end = (i + length as usize + 1).min(input.len());
+                        output.extend_from_slice(&input[i..end]);
+                        i = end;
+                    }
+                    _ => {
+                        let Some(&byte) = input.get(i) else { break };
+                        output.resize(output.len() + (257 - length as usize), byte);
+                        i += 1;
+                    }
                 }
             }
-        }
-        Ok(output)
+            Ok(())
+        })
+    }
+
+    /// Apply the predictor, reporting the inflated byte count if it fails.
+    fn apply_predictor(data: Vec<u8>, params: Option<&Dictionary>, limit: Option<usize>) -> FilterResult {
+        let size = data.len();
+        Self::decompress_predictor(data, params, limit).map_err(|err| (err, size))
     }
 
     fn decompress_predictor(mut data: Vec<u8>, params: Option<&Dictionary>, limit: Option<usize>) -> Result<Vec<u8>> {
@@ -1836,6 +1888,21 @@ mod test {
             Stream::decode_run_length(&bomb, Some(64 * 1024)),
             Err(Error::Decompress(DecompressError::MemoryLimitExceeded { limit })) if limit == 64 * 1024
         ));
+    }
+
+    #[test]
+    fn final_filter_bytes_without_a_trailing_check_still_respect_limit() {
+        for (filter, data) in [
+            ("ASCIIHexDecode", &b"4>"[..]),
+            ("ASCII85Decode", &b"!!"[..]),
+            ("RunLengthDecode", &[1, b'a', b'b'][..]),
+        ] {
+            let stream = Stream::new(crate::dictionary! { "Filter" => filter }, data.to_vec());
+            assert!(matches!(
+                stream.decompressed_content_with_limit(0),
+                Err(Error::Decompress(DecompressError::MemoryLimitExceeded { limit: 0 }))
+            ));
+        }
     }
 
     #[test]

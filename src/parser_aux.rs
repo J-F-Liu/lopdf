@@ -300,9 +300,7 @@ impl Document {
                 "'" => match current_encoding {
                     Some(encoding) => {
                         line.next_line();
-                        if !state.text.ends_with('\n') {
-                            state.text.push('\n');
-                        }
+                        end_line(&mut state.text, &mut state.chunks);
                         let res = collect_text(&mut state.text, encoding, &operation.operands);
                         if let Err(err) = res {
                             state.chunks.push(Err(err));
@@ -315,9 +313,7 @@ impl Document {
                 "\"" => match current_encoding {
                     Some(encoding) => {
                         line.next_line();
-                        if !state.text.ends_with('\n') {
-                            state.text.push('\n');
-                        }
+                        end_line(&mut state.text, &mut state.chunks);
                         if let Some(string_operand) = operation.operands.get(2) {
                             let res = collect_text(&mut state.text, encoding, std::slice::from_ref(string_operand));
                             if let Err(err) = res {
@@ -331,9 +327,7 @@ impl Document {
                 // like the `ET` arm above.
                 "T*" => {
                     line.next_line();
-                    if !state.text.ends_with('\n') {
-                        state.text.push('\n');
-                    }
+                    end_line(&mut state.text, &mut state.chunks);
                 }
                 "ET" if !state.text.ends_with('\n') => state.text.push('\n'),
                 "ET" => {}
@@ -712,8 +706,8 @@ fn operands_as_floats<const N: usize>(operands: &[Object]) -> Option<[f64; N]> {
     Some(floats)
 }
 
-/// End the line being collected. If the current chunk is empty, as right after a `Tf`,
-/// end the previous chunk instead.
+/// End the line being collected. If no text is currently being collected, as right after
+/// a `Tf`, end the previous chunk instead.
 fn end_line(current_text: &mut String, chunks: &mut [Result<String>]) {
     let text = if current_text.is_empty() {
         match chunks.last_mut() {
@@ -2165,5 +2159,62 @@ mod encode_equivalence_tests {
         assert_eq!(encode(&encoding, "A\u{1F600}B", "?"), vec![b'A', b'?', b'B']);
         // The empty string yields no bytes of its own.
         assert_eq!(encode(&encoding, "", "?"), vec![b'?']);
+    }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+mod line_break_chunk_tests {
+    use crate::Object;
+    use crate::content::Operation;
+    use crate::creator::tests::create_document_with_operations;
+
+    #[test]
+    fn line_break_operators_after_a_tf_flush_do_not_put_newlines_at_chunk_start() {
+        let show = |text: &str| Operation::new("Tj", vec![Object::string_literal(text)]);
+        let sequences = [
+            ("T*", vec![Operation::new("T*", vec![]), show("second")]),
+            ("'", vec![Operation::new("'", vec![Object::string_literal("second")])]),
+            (
+                "\"",
+                vec![Operation::new(
+                    "\"",
+                    vec![0.into(), 0.into(), Object::string_literal("second")],
+                )],
+            ),
+        ];
+
+        for (name, line_break) in sequences {
+            let mut operations = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                show("first"),
+                Operation::new("Tf", vec!["F1".into(), 14.into()]),
+            ];
+            operations.extend(line_break);
+            operations.push(Operation::new("ET", vec![]));
+
+            let doc = create_document_with_operations(operations);
+            let chunks = doc.extract_text_chunks(&[1]);
+            let strings: Vec<&str> = chunks
+                .iter()
+                .filter_map(|chunk| chunk.as_ref().ok())
+                .map(String::as_str)
+                .collect();
+            assert!(
+                strings.iter().all(|chunk| !chunk.starts_with('\n')),
+                "{name}: {chunks:?}"
+            );
+            assert!(strings.join("").contains("first\nsecond"), "{name}: {chunks:?}");
+        }
+
+        // A leading T* before any text must not produce a blank line before the first word.
+        let doc = create_document_with_operations(vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("T*", vec![]),
+            show("start"),
+            Operation::new("ET", vec![]),
+        ]);
+        assert_eq!(doc.extract_text(&[1]).unwrap(), "start\n");
     }
 }

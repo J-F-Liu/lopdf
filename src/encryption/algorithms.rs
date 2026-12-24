@@ -675,7 +675,7 @@ impl PasswordAlgorithm {
         // Pad the final RC4 output to 32 bytes; that is /U.
         result.resize(32, 0);
 
-        getrandom::fill(&mut result[16..]).expect("OS random number generator failed");
+        getrandom::fill(&mut result[16..])?;
 
         Ok(result)
     }
@@ -818,15 +818,15 @@ impl PasswordAlgorithm {
         &self, file_encryption_key: &[u8], password: &[u8], user_key: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<u8>), DecryptionError> {
         let mut value = [0u8; 48];
-        getrandom::fill(&mut value[32..]).expect("OS random number generator failed");
+        getrandom::fill(&mut value[32..])?;
 
-        let validation_salt = &value[32..][..8];
+        let validation_salt = &value[32..40];
         let hashed = self.compute_hash(password, validation_salt, user_key)?;
         value[..32].copy_from_slice(&hashed);
 
         // Compute the 32-byte hash using algorithm 2.B with an input string consisting of the
         // UTF-8 password concatenated with the key salt.
-        let key_salt = &value[40..][..8];
+        let key_salt = &value[40..];
         let key = aes256_key(&self.compute_hash(password, key_salt, user_key)?);
 
         let mut encrypted = file_encryption_key.to_vec();
@@ -855,7 +855,7 @@ impl PasswordAlgorithm {
         bytes[9..][..3].copy_from_slice(b"adb");
 
         // Set bytes 12-15 to 4 bytes of random data, which will be ignored.
-        getrandom::fill(&mut bytes[12..][..4]).expect("OS random number generator failed");
+        getrandom::fill(&mut bytes[12..16])?;
 
         // Encrypt the 16-byte block using AES-256 in ECB mode with an initialization vector of
         // zero, using the file encryption key as the key.

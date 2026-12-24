@@ -1,7 +1,6 @@
 #[cfg(not(feature = "async"))]
 mod sync_tests {
     use lopdf::{Document, Error, LoadOptions, Object, ParseError};
-    use std::assert_matches;
     use std::fs::File;
 
     #[test]
@@ -239,7 +238,10 @@ mod sync_tests {
                 ..Default::default()
             },
         );
-        assert_matches!(strict.unwrap_err(), Error::Parse(ParseError::InvalidFileHeader));
+        assert!(matches!(
+            strict.unwrap_err(),
+            Error::Parse(ParseError::InvalidFileHeader)
+        ));
 
         if let Err(error) = Document::load_mem_with_options(buf, LoadOptions::default()) {
             assert!(

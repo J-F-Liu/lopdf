@@ -182,7 +182,23 @@ impl Document {
     /// # Panics
     ///
     /// Panics if the objects need IDs past `u32::MAX`, as [`Document::new_object_id`] does.
+    /// Use [`Self::try_renumber_objects_with`] for a non-panicking result.
     pub fn renumber_objects_with(&mut self, starting_id: u32) {
+        self.try_renumber_objects_with(starting_id)
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// Like [`Self::renumber_objects_with`], but returns [`Error::ObjectIdOverflow`]
+    /// without changing the document if an ID would exceed `u32::MAX`.
+    pub fn try_renumber_objects_with(&mut self, starting_id: u32) -> crate::Result<()> {
+        let max_id = match self.objects.len() {
+            0 => starting_id.saturating_sub(1),
+            count => u32::try_from(count - 1)
+                .ok()
+                .and_then(|offset| starting_id.checked_add(offset))
+                .ok_or(Error::ObjectIdOverflow)?,
+        };
+
         let mut replace = BTreeMap::new();
         let mut i = 0;
 
@@ -243,14 +259,6 @@ impl Document {
         let mut ids = self.objects.keys().cloned().collect::<Vec<ObjectId>>();
         ids.sort_unstable();
 
-        let max_id = match ids.len() {
-            0 => starting_id.saturating_sub(1),
-            count => u32::try_from(count - 1)
-                .ok()
-                .and_then(|offset| starting_id.checked_add(offset))
-                .unwrap_or_else(|| panic!("{}", Error::ObjectIdOverflow)),
-        };
-
         for (&id, new_id) in ids.iter().zip(starting_id..=max_id) {
             if id.0 != new_id {
                 replace.insert(id, (new_id, id.1));
@@ -287,6 +295,7 @@ impl Document {
         self.traverse_objects(action);
 
         self.max_id = max_id;
+        Ok(())
     }
 
     pub fn change_content_stream(&mut self, stream_id: ObjectId, content: Vec<u8>) {

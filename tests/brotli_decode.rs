@@ -102,3 +102,38 @@ fn brotli_filter_applies_predictor_parameters() {
     );
     assert_eq!(stream.decompressed_content().unwrap(), expected);
 }
+
+#[test]
+fn brotli_chain_with_dict_decode_parms_applies_predictor_to_inner_filter() {
+    use std::io::Write;
+
+    const EXPECTED: &[u8] = &[100, 3, 101, 2, 102, 1];
+    // Brotli of (Flate of PNG-Up-predictor-encoded EXPECTED). With a dict-form DecodeParms on a
+    // multi-filter chain, the predictor belongs to the inner Flate layer, not Brotli's output.
+    const BROTLI_OF_FLATED_PREDICTOR: &[u8] = &[
+        11, 7, 128, 120, 156, 99, 74, 97, 102, 98, 252, 15, 68, 0, 8, 100, 2, 110, 3,
+    ];
+    let outer_brotli = Stream::new(
+        dictionary! {
+            "Filter" => vec![Object::from("BrotliDecode"), Object::from("FlateDecode")],
+            "DecodeParms" => dictionary! { "Predictor" => 12, "Columns" => 2 },
+        },
+        BROTLI_OF_FLATED_PREDICTOR.to_vec(),
+    );
+    assert_eq!(outer_brotli.decompressed_content().unwrap(), EXPECTED);
+
+    // The reverse order puts Brotli inner: Flate outer wraps Brotli-compressed predictor-encoded
+    // EXPECTED, so dict-form DecodeParms must reach Brotli rather than the Flate layer.
+    const BROTLI_OF_PREDICTOR: &[u8] = &[11, 4, 128, 2, 100, 3, 2, 1, 255, 2, 1, 255, 3];
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(BROTLI_OF_PREDICTOR).unwrap();
+    let flated_brotli = encoder.finish().unwrap();
+    let inner_brotli = Stream::new(
+        dictionary! {
+            "Filter" => vec![Object::from("FlateDecode"), Object::from("BrotliDecode")],
+            "DecodeParms" => dictionary! { "Predictor" => 12, "Columns" => 2 },
+        },
+        flated_brotli,
+    );
+    assert_eq!(inner_brotli.decompressed_content().unwrap(), EXPECTED);
+}

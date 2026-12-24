@@ -14,6 +14,7 @@ use thiserror::Error;
 pub use algorithms::PasswordAlgorithm;
 
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum DecryptionError {
     #[error("the /Encrypt dictionary is missing")]
     MissingEncryptDictionary,
@@ -62,6 +63,8 @@ pub enum DecryptionError {
     StringPrep(#[from] stringprep::Error),
     #[error("invalid padding encountered when decrypting, key might be incorrect")]
     Padding,
+    #[error("the OS random number generator failed")]
+    RandomNumberGeneration(#[from] getrandom::Error),
 }
 
 bitflags! {

@@ -203,10 +203,12 @@ fn normalize_datetime(raw: &str) -> Option<(String, PdfOffset)> {
 
     let offset = match offset_part {
         "" => PdfOffset::Missing,
-        // Require at least the hour field before a UT offset so strings like "2024-05" are rejected.
-        _ if date_part.len() < 10 => return None,
         "Z" | "Z00" | "Z0000" => PdfOffset::Utc,
         _ => {
+            // Numeric offsets require a full date so `YYYY-MM` is not read as an ISO prefix.
+            if date_part.len() < 8 {
+                return None;
+            }
             let (sign, digits) = offset_part.split_at(1);
             if !matches!(sign, "+" | "-") || !digits.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -532,6 +534,15 @@ fn parse_datetime_offset_missing_time() {
     assert_eq!(dt, Some(expected));
 }
 
+#[cfg(all(test, any(feature = "chrono", feature = "jiff", feature = "time")))]
+const INVALID_DATETIME_VARIANTS: &[&str] = &[
+    "D:20240115123045Z05'00'",
+    "2024-05",
+    "D:20240115123045+020",
+    "D:2024-05",
+    "D:2024+02'",
+];
+
 #[cfg(feature = "chrono")]
 #[test]
 fn parse_datetime_iso_variants_chrono() {
@@ -579,6 +590,17 @@ fn parse_datetime_iso_variants_chrono() {
                 .with_ymd_and_hms(2024, 5, 15, 12, 0, 0)
                 .unwrap(),
         ),
+        (
+            "D:20240101Z",
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap().fixed_offset(),
+        ),
+        (
+            "D:20240101+02'00'",
+            FixedOffset::east_opt(2 * 3600)
+                .unwrap()
+                .with_ymd_and_hms(2024, 1, 1, 0, 0, 0)
+                .unwrap(),
+        ),
     ];
     for &(raw, expected) in cases {
         let dt: Option<DateTime<FixedOffset>> = Object::string_literal(raw)
@@ -587,7 +609,7 @@ fn parse_datetime_iso_variants_chrono() {
         assert_eq!(dt, Some(expected), "{raw}");
     }
 
-    for invalid in ["D:20240115123045Z05'00'", "2024-05", "D:20240115123045+020"] {
+    for &invalid in INVALID_DATETIME_VARIANTS {
         let dt: Result<DateTime<FixedOffset>, _> = Object::string_literal(invalid).as_datetime().unwrap().try_into();
         assert!(dt.is_err(), "{invalid}");
     }
@@ -607,6 +629,8 @@ fn parse_datetime_iso_variants_jiff() {
         ("D:202405", "2024-05-01T00:00:00Z"),
         ("D:2024051512", "2024-05-15T12:00:00Z"),
         ("D:2024051512+02'00'", "2024-05-15T10:00:00Z"),
+        ("D:20240101Z", "2024-01-01T00:00:00Z"),
+        ("D:20240101+02'00'", "2023-12-31T22:00:00Z"),
     ];
     for &(raw, expected_ts) in cases {
         let dt: ZonedDateTime = Object::string_literal(raw).as_datetime().unwrap().try_into().unwrap();
@@ -614,7 +638,7 @@ fn parse_datetime_iso_variants_jiff() {
         assert_eq!(dt.timestamp(), expected, "{raw}");
     }
 
-    for invalid in ["D:20240115123045Z05'00'", "2024-05", "D:20240115123045+020"] {
+    for &invalid in INVALID_DATETIME_VARIANTS {
         let dt: Result<ZonedDateTime, _> = Object::string_literal(invalid).as_datetime().unwrap().try_into();
         assert!(dt.is_err(), "{invalid}");
     }
@@ -625,6 +649,7 @@ fn parse_datetime_iso_variants_jiff() {
 fn parse_datetime_iso_variants_time() {
     use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 
+    let d0 = Date::from_calendar_date(2024, Month::January, 1).unwrap();
     let d1 = Date::from_calendar_date(2024, Month::January, 15).unwrap();
     let t1 = Time::from_hms(12, 30, 45).unwrap();
     let d2 = Date::from_calendar_date(2024, Month::May, 15).unwrap();
@@ -640,13 +665,7 @@ fn parse_datetime_iso_variants_time() {
             "D:20240115123045-05",
             d1.with_time(t1).assume_offset(UtcOffset::from_hms(-5, 0, 0).unwrap()),
         ),
-        (
-            "D:2024",
-            Date::from_calendar_date(2024, Month::January, 1)
-                .unwrap()
-                .midnight()
-                .assume_utc(),
-        ),
+        ("D:2024", d0.midnight().assume_utc()),
         (
             "D:202405",
             Date::from_calendar_date(2024, Month::May, 1)
@@ -663,13 +682,18 @@ fn parse_datetime_iso_variants_time() {
             d2.with_time(Time::from_hms(12, 0, 0).unwrap())
                 .assume_offset(UtcOffset::from_hms(2, 0, 0).unwrap()),
         ),
+        ("D:20240101Z", d0.midnight().assume_utc()),
+        (
+            "D:20240101+02'00'",
+            d0.midnight().assume_offset(UtcOffset::from_hms(2, 0, 0).unwrap()),
+        ),
     ];
     for &(raw, expected) in cases {
         let dt: OffsetDateTime = Object::string_literal(raw).as_datetime().unwrap().try_into().unwrap();
         assert_eq!(dt, expected, "{raw}");
     }
 
-    for invalid in ["D:20240115123045Z05'00'", "2024-05", "D:20240115123045+020"] {
+    for &invalid in INVALID_DATETIME_VARIANTS {
         let dt: Result<OffsetDateTime, _> = Object::string_literal(invalid).as_datetime().unwrap().try_into();
         assert!(dt.is_err(), "{invalid}");
     }
