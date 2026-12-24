@@ -1,12 +1,11 @@
 use crate::cmap_section::{ArrayOfTargetStrings, CMapParseError, CMapSection, CodeLen, SourceCode, SourceRangeMapping};
-use crate::parser::{NomResult, ParserInput, comment, dict_dup, dictionary, eol, hex_char, name};
+use crate::parser::{NomError, NomResult, ParserInput, hex_char, is_regular, space};
 use nom::Parser;
 use nom::branch::alt;
 pub use nom::bytes::complete::tag;
-use nom::bytes::complete::take_till1;
-use nom::combinator::{map, opt};
-use nom::error::ParseError;
-use nom::multi::{fold_many_m_n, fold_many0, fold_many1, many_m_n, many_till, many0, many1, separated_list1};
+use nom::bytes::complete::{take, take_till, take_while1};
+use nom::combinator::{map, map_opt, opt, rest};
+use nom::multi::{many_m_n, many_till, many0, many1};
 use nom::sequence::{pair, preceded, separated_pair, terminated};
 use nom::{character::complete::digit1, sequence::delimited};
 
@@ -22,208 +21,73 @@ impl<E> From<nom::Err<E>> for CMapParseError {
 }
 
 pub(crate) fn parse(stream_content: ParserInput) -> Result<Vec<CMapSection>, CMapParseError> {
-    let result = cmap_stream(stream_content);
-    let result = result.map_err(CMapParseError::from)?;
-    Ok(result.1)
+    let (_, sections) = cmap_stream(stream_content)?;
+    let has_mappings = sections
+        .iter()
+        .any(|section| !matches!(section, CMapSection::CsRange(_)));
+    // A CMap that maps codes only to CIDs, such as a copy of Identity-H, is not a ToUnicode CMap.
+    if !has_mappings && stream_content.windows(8).any(|word| word == b"begincid") {
+        return Err(CMapParseError::Error);
+    }
+    Ok(sections)
 }
 
-// Everything after `endcmap` only registers the CMap resource and closes the
-// dictionaries (`CMapName currentdict /CMap defineresource pop end end`); it carries no
-// mappings, so it is not parsed. Producers write it in different ways, and a CMap whose
-// mappings parsed should not be thrown away because of it.
+// A CMap is a PostScript program, and producers write what surrounds its mappings in many ways:
+// InDesign leaves out the `/` of a key, LuaMetaTeX puts a key and its value on two lines, others
+// leave out a `def` or the whole preamble. None of it maps a code, so skip every token that does
+// not start a section.
 fn cmap_stream(input: ParserInput) -> NomResult<Vec<CMapSection>> {
-    preceded(cidinit_procset, cmap_resource_dictionary).parse(input)
+    let section = alt((codespace_range_section, bf_char_section, bf_range_section));
+    preceded(space, many1(map(many_till(token, section), |(_, section)| section))).parse(input)
 }
 
-fn space0(input: ParserInput) -> NomResult<()> {
-    fold_many0(alt((tag(&b" "[..]), tag("\t"))), || {}, |_, _| ()).parse(input)
+/// A name, an operator, a string or a single delimiter, and the white space and comments after it.
+fn token(input: ParserInput) -> NomResult<()> {
+    let word = map((opt(tag("/")), take_while1(is_regular)), |_| ());
+    // A string without its `)` must not take the sections with it.
+    let string = map((tag("("), take_till(|byte| b")\r\n".contains(&byte))), |_| ());
+    // `space` leaves a comment only if no end-of-line marker follows, so it is the last token.
+    let last_comment = map((tag("%"), rest), |_| ());
+    let delimiter = map(take(1usize), |_| ());
+    terminated(alt((word, string, last_comment, delimiter)), space).parse(input)
 }
 
-fn space1(input: ParserInput) -> NomResult<()> {
-    fold_many1(alt((tag(&b" "[..]), tag("\t"))), || {}, |_, _| ()).parse(input)
-}
-
-fn multispace0(input: ParserInput) -> NomResult<()> {
-    let space = tag(&b" "[..]).map(|_| ());
-    let tab = tag("\t").map(|_| ());
-    let eol = eol.map(|_| ());
-    fold_many0(alt((space, tab, eol, comment)), || {}, |_, _| ()).parse(input)
-}
-
-fn multispace1(input: ParserInput) -> NomResult<()> {
-    let space = tag(&b" "[..]).map(|_| ());
-    let tab = tag("\t").map(|_| ());
-    let eol = eol.map(|_| ());
-    fold_many1(alt((space, tab, eol, comment)), || {}, |_, _| ()).parse(input)
-}
-
-fn cidinit_procset(input: ParserInput) -> NomResult<()> {
-    (
-        opt(tag("\u{FEFF}".as_bytes())),
-        multispace0,
-        tag(&b"/CIDInit"[..]),
-        space0,
-        alt((tag(&b"/ProcSet"[..]), tag(&b"/Procset"[..]))),
-        space1,
-        tag(&b"findresource"[..]),
-        space1,
-        tag(&b"begin"[..]),
-        multispace1,
-    )
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn cmap_resource_dictionary(input: ParserInput) -> NomResult<Vec<CMapSection>> {
-    let begin_parser = (
-        digit1,
-        space1,
-        tag(&b"dict"[..]),
-        space1,
-        tag(&b"begin"[..]),
-        multispace1,
-    );
-    preceded(begin_parser, cmap_data).parse(input)
-}
-
-fn cmap_data(input: ParserInput) -> NomResult<Vec<CMapSection>> {
-    let cmap_end = tag(&b"endcmap"[..]);
+/// The section `name`. It ends at the first line that `lines` cannot read, which is normally its
+/// `end` operator.
+fn section<'a, T>(
+    name: &'static str, lines: impl Parser<ParserInput<'a>, Output = T, Error = NomError<'a>>,
+) -> impl Parser<ParserInput<'a>, Output = T, Error = NomError<'a>> {
     delimited(
-        (tag(&b"begincmap"[..]), multispace1),
-        preceded(cmap_metadata, cmap_codespace_and_mappings),
-        cmap_end,
+        (opt(digit1), space, tag("begin"), tag(name), space),
+        lines,
+        opt((tag("end"), tag(name), space)),
+    )
+}
+
+fn codespace_range_section(input: ParserInput) -> NomResult<CMapSection> {
+    let ranges = many1(terminated(code_range_pair, space));
+    section("codespacerange", ranges).map(CMapSection::CsRange).parse(input)
+}
+
+fn code_range_pair(input: ParserInput) -> NomResult<(SourceCode, SourceCode, CodeLen)> {
+    map_opt(
+        separated_pair(source_code, space, source_code),
+        |((begin, begin_len), (end, end_len))| (begin_len == end_len).then_some((begin, end, begin_len)),
     )
     .parse(input)
 }
 
-fn cmap_metadata(input: ParserInput) -> NomResult<()> {
-    let metadata_parser = alt((
-        cid_system_info,
-        cmap_name,
-        cmap_type,
-        cmap_version,
-        uidoffset,
-        wmode,
-        xuid,
-    ));
-    fold_many_m_n(1, 7, metadata_parser, || (), |_, _| ()).parse(input)
-}
-
-fn cid_system_info(input: ParserInput) -> NomResult<()> {
-    // Note: Can array of CIDSystemInfo occur here?
-    // Normally in cmap this can be an array, but can it be also if this is a ToUnicode cmap?
-    (
-        tag(&b"/CIDSystemInfo"[..]),
-        multispace0,
-        alt((terminated(dictionary, multispace0), terminated(dict_dup, multispace1))),
-        tag(&b"def"[..]),
-        multispace1,
+/// The bytes of a hexadecimal string, which can contain white space.
+fn hex_string<'a>(min: usize, max: usize) -> impl Parser<ParserInput<'a>, Output = Vec<u8>, Error = NomError<'a>> {
+    delimited(
+        pair(tag("<"), space),
+        many_m_n(min, max, terminated(hex_char, space)),
+        tag(">"),
     )
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn cmap_name(input: ParserInput) -> NomResult<()> {
-    // xdvipdfmx can name a CMap after the path of its font file, `//usr/...`, which is not
-    // one name and can contain spaces. The name maps nothing, so skip the rest of it.
-    let rest_of_name = preceded(space0, take_till1(|byte| b" \t\r\n".contains(&byte)));
-    let def = (space1, tag(&b"def"[..]), multispace1);
-    (tag(&b"/CMapName"[..]), space0, name, many_till(rest_of_name, def))
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn cmap_type(input: ParserInput) -> NomResult<()> {
-    (
-        tag(&b"/CMapType"[..]),
-        space1,
-        digit1,
-        space1,
-        tag(&b"def"[..]),
-        multispace1,
-    )
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn cmap_version(input: ParserInput) -> NomResult<()> {
-    let version = (digit1, opt((tag(&b"."[..]), digit1)));
-    (
-        tag(&b"/CMapVersion"[..]),
-        space1,
-        version,
-        space1,
-        tag(&b"def"[..]),
-        multispace1,
-    )
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn wmode(input: ParserInput) -> NomResult<()> {
-    (
-        tag(&b"/WMode"[..]),
-        space1,
-        digit1,
-        space1,
-        tag(&b"def"[..]),
-        multispace1,
-    )
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn uidoffset(input: ParserInput) -> NomResult<()> {
-    (
-        tag(&b"/UIDOffset"[..]),
-        space1,
-        digit1,
-        space1,
-        tag(&b"def"[..]),
-        multispace1,
-    )
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn xuid(input: ParserInput) -> NomResult<()> {
-    let array = (tag(&b"["[..]), separated_list1(space1, digit1), tag(&b"]"[..]));
-    (tag(&b"/XUID"[..]), space1, array, space1, tag(&b"def"[..]), multispace1)
-        .parse(input)
-        .map(|(i, _)| (i, ()))
-}
-
-fn cmap_codespace_and_mappings(input: ParserInput) -> NomResult<Vec<CMapSection>> {
-    many1(alt((codespace_range_section, bf_char_section, bf_range_section))).parse(input)
-}
-
-fn codespace_range_section(input: ParserInput) -> NomResult<CMapSection> {
-    let begin_section = (digit1, space1, tag(&b"begincodespacerange"[..]), multispace1);
-    let end_section = (tag(&b"endcodespacerange"[..]), multispace1);
-    let parse_range = delimited(space0, code_range_pair, multispace1);
-    let (rest_of_input, ranges_result) = delimited(begin_section, many1(parse_range), end_section).parse(input)?;
-    Ok((rest_of_input, CMapSection::CsRange(ranges_result)))
-}
-
-fn code_range_pair(input: ParserInput) -> NomResult<(SourceCode, SourceCode, CodeLen)> {
-    let (rest_of_input, ((code_begin, code_len_beg), (code_end, code_len_end))) =
-        separated_pair(source_code, space0, source_code).parse(input)?;
-    if code_len_beg != code_len_end {
-        create_code_len_err(rest_of_input)
-    } else {
-        Ok((rest_of_input, (code_begin, code_end, code_len_beg)))
-    }
-}
-
-fn create_code_len_err<'a, T, E: ParseError<ParserInput<'a>>>(input: ParserInput<'a>) -> Result<T, nom::Err<E>> {
-    Err(nom::Err::Failure(nom::error::make_error(
-        input,
-        nom::error::ErrorKind::LengthValue,
-    )))
 }
 
 fn source_code(input: ParserInput) -> NomResult<(SourceCode, CodeLen)> {
-    let (rest_of_input, bytes) = delimited(tag(&b"<"[..]), many_m_n(1, 4, hex_char), tag(&b">"[..])).parse(input)?;
+    let (rest_of_input, bytes) = hex_string(1, 4).parse(input)?;
     let code_len = bytes.len();
     let source_code = bytes
         .into_iter()
@@ -234,57 +98,40 @@ fn source_code(input: ParserInput) -> NomResult<(SourceCode, CodeLen)> {
     Ok((rest_of_input, (source_code, code_len as u8)))
 }
 
-fn hex_u16(input: ParserInput) -> NomResult<u16> {
-    map(pair(hex_char, hex_char), |(h1, h2)| h1 as u16 * 256 + h2 as u16).parse(input)
-}
-
 fn bf_char_section(input: ParserInput) -> NomResult<CMapSection> {
-    let begin_section = (digit1, space1, tag(&b"beginbfchar"[..]), multispace1);
-    let end_section = (tag(&b"endbfchar"[..]), multispace1);
-    let bf_char_line = delimited(space0, separated_pair(source_code, space0, target_string), multispace1);
     // Some real-world ToUnicode CMaps contain sections like `0 beginbfchar ... endbfchar`.
     // Accept empty sections to avoid failing extraction (specifically calling extract_text)
-    let (rest_of_input, bf_char_mappings) = delimited(begin_section, many0(bf_char_line), end_section).parse(input)?;
-    Ok((rest_of_input, CMapSection::BfChar(bf_char_mappings)))
+    let line = terminated(separated_pair(source_code, space, target_string), space);
+    section("bfchar", many0(line)).map(CMapSection::BfChar).parse(input)
 }
 
 fn target_string(input: ParserInput) -> NomResult<Vec<u16>> {
     // according to specification dstString can be up to 512 bytes
     // in ToUnicode cmap these should be 2-byte big endian Unicode values
-    delimited(
-        tag(&b"<"[..]),
-        many_m_n(1, 256, terminated(hex_u16, multispace0)),
-        tag(&b">"[..]),
-    )
+    // An empty string gives the code no text, and `<20>` is short for `<0020>`.
+    map_opt(hex_string(0, 512), |bytes| match bytes.as_chunks() {
+        ([], [low]) => Some(vec![u16::from(*low)]),
+        (units, []) => Some(units.iter().map(|unit| u16::from_be_bytes(*unit)).collect()),
+        _ => None,
+    })
     .parse(input)
 }
 
 fn bf_range_section(input: ParserInput) -> NomResult<CMapSection> {
-    let begin_section = (digit1, space1, tag(&b"beginbfrange"[..]), multispace1);
-    let end_section = (tag(&b"endbfrange"[..]), multispace1);
     // Some real-world ToUnicode CMaps contain sections like `0 beginbfrange ... endbfrange`.
     // Accept empty sections to avoid failing extraction (specifically calling extract_text)
-    let (rest_of_input, bf_range_mappings) =
-        delimited(begin_section, many0(bf_range_line), end_section).parse(input)?;
-    Ok((rest_of_input, CMapSection::BfRange(bf_range_mappings)))
+    section("bfrange", many0(bf_range_line))
+        .map(CMapSection::BfRange)
+        .parse(input)
 }
 
 fn bf_range_line(input: ParserInput) -> NomResult<SourceRangeMapping> {
-    let bf_range_parser = separated_pair(
-        code_range_pair,
-        multispace0,
-        alt((target_string.map(|res| vec![res]), range_target_array)),
-    );
-    delimited(space0, bf_range_parser, multispace1).parse(input)
+    let target = alt((target_string.map(|res| vec![res]), range_target_array));
+    terminated(separated_pair(code_range_pair, space, target), space).parse(input)
 }
 
 fn range_target_array(input: ParserInput) -> NomResult<ArrayOfTargetStrings> {
-    delimited(
-        (tag(&b"["[..]), multispace0),
-        many1(terminated(target_string, multispace0)),
-        tag(&b"]"[..]),
-    )
-    .parse(input)
+    delimited(pair(tag("["), space), many1(terminated(target_string, space)), tag("]")).parse(input)
 }
 
 #[cfg(test)]
@@ -442,39 +289,114 @@ mod tests {
         );
     }
 
+    /// Real producers write these around the same mappings.
     #[test]
-    fn parse_cid_system_info() {
-        let data = b"/CIDSystemInfo <<
-/Registry (Adobe)
-/Ordering (UCS)
-/Supplement 0
->> def
-";
-        assert!(cid_system_info(test_span(data)).is_ok())
+    fn parse_cmap_whatever_precedes_the_sections() {
+        for preamble in [
+            // The usual form.
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <<\n\
+             /Registry (Adobe)\n/Ordering (UCS)\n/Supplement 0\n>> def\n/CMapName /Adobe-Identity-UCS def\n\
+             /CMapType 2 def\n",
+            "/CIDSystemInfo 3 dict dup begin\n  /Registry (callas) def\n  /Ordering (MyriadPro-Regular14-UCMap) def\n  \
+             /Supplement 0 def\nend def\n",
+            "/CIDSystemInfo << /Registry(Adobe) /Ordering(UCS) /Supplement 0>>def\n",
+            "/CMapName /Adobe-UCS-0 def\n/CMapVersion 10.001 def\n/CMapVersion 0 def\n/UIDOffset 950 def\n\
+             /XUID [1 10 25343] def\n/WMode 0 def\n",
+            // LuaMetaTeX.
+            "%!PS-Adobe-3.0 Resource-CMap\n%%Title: (TeX-HAFTBR-LMSans10-Bold-0 TeX HAFTBR-LMSans10-Bold 0)|\n\
+             /CIDInit /ProcSet findresource begin\n  12 dict begin\n    begincmap\n      /CIDSystemInfo\n        \
+             << /Registry (TeX) /Ordering (HAFTBR-LMSans10-Bold) /Supplement 0 >>\n      def\n      /CMapName\n        \
+             /TeX-Identity-HAFTBR-LMSans10-Bold\n      def\n      /CMapType\n        2\n      def\n      ",
+            // InDesign and CorelDRAW: no `/` before a key.
+            "begincmap\nCIDSystemInfo\n<< /Registry (Adobe)\n/Ordering (UCS) /Supplement 0 >> def\nWMode 0 def\n",
+            // Distiller: `def` in a dictionary. Others: no dictionary, and no `def` after a value.
+            "/CIDSystemInfo <<\r/Registry (Times-Roman+0) def\r/Ordering (T1UV) def\r/Supplement 0 def\r>> def\r",
+            "/CIDSystemInfo\n  /Registry (Adobe) def\n  /Ordering (Identity) def\n  /Supplement 0 def\nend def\n",
+            "/CMapName /Uni-Utf8-H\n/CMapType 2 def\n",
+            // A `%` that starts no comment, and a `(` that starts no string.
+            "/CIDSystemInfo << /Registry (100% Adobe) /Ordering (UCS) /Supplement 0 >> def ",
+            "/CMapName /Helvetica(1 def\n",
+            "/Adobe-Korea1-UCS2 usecmap\n/CMapName /beginbfchar def\n% 1 beginbfchar <0003> <0042>\n",
+            "begincmap\n",
+            "",
+        ] {
+            let sections = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                 1 beginbfchar\n<0003> <0041>\nendbfchar\nendcmap\n";
+            assert_eq!(
+                parse([preamble, sections].concat().as_bytes()).expect(preamble),
+                [
+                    CMapSection::CsRange(vec![(0x0000, 0xffff, 2)]),
+                    CMapSection::BfChar(vec![((0x0003, 2), vec![0x0041])]),
+                ],
+                "{preamble}"
+            );
+        }
     }
 
     #[test]
-    fn parse_cid_system_info_dict_dup() {
-        let data = b"/CIDSystemInfo 3 dict dup begin
-  /Registry (callas) def
-  /Ordering (MyriadPro-Regular14-UCMap) def
-  /Supplement 0 def
-end def
-";
-        assert!(cid_system_info(test_span(data)).is_ok())
+    fn parse_sections_without_white_space() {
+        let data = b"1 begincodespacerange<00><FF>endcodespacerange 2 beginbfrange<01><02><0041><03><04>[<0043>\
+            <0044>]endbfrange 1 beginbfchar<05><0045>endbfchar endcmap";
+        assert_eq!(
+            parse(data).unwrap(),
+            [
+                CMapSection::CsRange(vec![(0x00, 0xff, 1)]),
+                CMapSection::BfRange(vec![
+                    ((0x01, 0x02, 1), vec![vec![0x0041]]),
+                    ((0x03, 0x04, 1), vec![vec![0x0043], vec![0x0044]]),
+                ]),
+                CMapSection::BfChar(vec![((0x05, 1), vec![0x0045])]),
+            ]
+        );
     }
 
     #[test]
-    fn parse_cid_system_info_with_spaces() {
-        let data = b"/CIDSystemInfo
-<< /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n";
-        assert!(cid_system_info(test_span(data)).is_ok())
+    fn parse_unusual_strings() {
+        let data = b"4 beginbfchar\n<01> <>\n<02> <20>\n<0003\r> <0041\r>\n<04> < 00 42 0043 >\nendbfchar\n";
+        assert_eq!(
+            parse(data).unwrap(),
+            [CMapSection::BfChar(vec![
+                ((0x01, 1), vec![]),
+                ((0x02, 1), vec![0x0020]),
+                ((0x0003, 2), vec![0x0041]),
+                ((0x04, 1), vec![0x0042, 0x0043]),
+            ])]
+        );
     }
 
     #[test]
-    fn parse_cid_system_info_without_space_before_def() {
-        let data = b"/CIDSystemInfo << /Registry(Adobe) /Ordering(UCS) /Supplement 0>>def\n";
-        assert!(cid_system_info(test_span(data)).is_ok())
+    fn parse_other_sections_when_a_line_is_invalid() {
+        let data = b"3 beginbfchar\n<01> <0041>\n<02> /B\n<03> <0043>\nendbfchar\n\
+            2 beginbfrange\n<00> <FFFF> <0061>\n<05> <06> <0061>\nendbfrange\n\
+            1 beginbfchar\n<07> <0063>\nendbfchar\n";
+        assert_eq!(
+            parse(data).unwrap(),
+            [
+                CMapSection::BfChar(vec![((0x01, 1), vec![0x0041])]),
+                CMapSection::BfRange(vec![]),
+                CMapSection::BfChar(vec![((0x07, 1), vec![0x0063])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_cmap_with_cids() {
+        let codespace = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n";
+        let cids = "1 begincidrange\n<0000> <FFFF> 0\nendcidrange\n";
+        let chars = "1 beginbfchar\n<0041> <0041>\nendbfchar\n";
+
+        assert!(parse([codespace, cids].concat().as_bytes()).is_err());
+        assert!(parse(cids.as_bytes()).is_err());
+        assert_eq!(parse([codespace, chars, cids].concat().as_bytes()).unwrap().len(), 2);
+        assert_eq!(parse(codespace.as_bytes()).unwrap().len(), 1);
+    }
+
+    /// Each `%` starts a comment that runs to the end of the stream, which must be read once.
+    #[test]
+    fn parse_long_comment_without_end_of_line() {
+        let data = [&b"1 beginbfchar <01> <0041> endbfchar "[..], &vec![b'%'; 1 << 20]].concat();
+        assert_eq!(parse(&data).unwrap().len(), 1);
+        assert!(parse(&vec![b'%'; 1 << 20]).is_err());
     }
 
     #[test]
@@ -539,16 +461,6 @@ end
         assert!(sections.contains(&CMapSection::BfChar(vec![((0x0c6d, 2), vec![0x2460])])));
     }
 
-    #[test]
-    fn parse_cmap_name() {
-        for name in [
-            &b"/CMapName /Adobe-Identity-UCS def\n"[..],
-            b"/CMapName /Adobe-UCS-0 def\n",
-        ] {
-            assert!(cmap_name(test_span(name)).is_ok())
-        }
-    }
-
     /// The names that xdvipdfmx writes for a font that it loads from a file.
     #[test]
     fn parse_cmap_with_a_file_path_as_name() {
@@ -565,37 +477,6 @@ end
             let (_, sections) = cmap_stream(test_span(data.as_bytes())).expect(name);
             assert!(sections.contains(&CMapSection::BfChar(vec![((0x0003, 2), vec![0x0041])])));
         }
-    }
-
-    #[test]
-    fn parse_cmap_type() {
-        let data = b"/CMapType 2 def\n";
-        assert!(cmap_type(test_span(data)).is_ok())
-    }
-
-    #[test]
-    fn parse_cmap_version() {
-        for version in [&b"/CMapVersion 0 def\n"[..], b"/CMapVersion 10.001 def\n"] {
-            assert!(cmap_version(test_span(version)).is_ok())
-        }
-    }
-
-    #[test]
-    fn parse_uidoffset() {
-        let data = b"/UIDOffset 950 def\n";
-        assert!(uidoffset(test_span(data)).is_ok())
-    }
-
-    #[test]
-    fn parse_xuid() {
-        let data = b"/XUID [1 10 25343] def\n";
-        assert!(xuid(test_span(data)).is_ok())
-    }
-
-    #[test]
-    fn parse_wmode() {
-        let data = b"/WMode 0 def\n";
-        assert!(wmode(test_span(data)).is_ok())
     }
 
     #[test]

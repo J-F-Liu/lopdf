@@ -1879,6 +1879,19 @@ mod tests {
         assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "\u{0391}\u{0392}");
     }
 
+    /// A code that the ToUnicode CMap gives no text reads as in a font without the CMap: through
+    /// StandardEncoding when there is no `/Encoding`. Code 1 has no character there.
+    #[test]
+    fn extract_text_reads_codes_that_the_tounicode_leaves_out_without_encoding() {
+        let cmap = to_unicode_cmap("<00> <FF>", &["<41> <3042>", "<42> <>"]);
+        let mut doc = doc_with_simple_font(b"ABC\x01", Some(cmap));
+        let mut dictionaries = doc.objects.values_mut().filter_map(|object| object.as_dict_mut().ok());
+        let font = dictionaries.find(|dict| dict.has_type(b"Font")).unwrap();
+        font.remove(b"Encoding").unwrap();
+
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "\u{3042}BC\u{fffd}");
+    }
+
     /// A ToUnicode CMap that cannot be parsed falls back to `/Encoding`, not to
     /// StandardEncoding (where 0xE9 would be "Ø").
     #[test]
