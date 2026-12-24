@@ -801,7 +801,7 @@ impl<'a> Reader<'a> {
 
     /// Read the header, the cross-reference data and the trailer, and return the version.
     fn read_trailer(&mut self) -> Result<String> {
-        let offset = self.buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0);
+        let offset = Self::header_offset(self.buffer);
         self.buffer = &self.buffer[offset..];
 
         let version = parser::header(self.buffer, self.strict).ok_or(ParseError::InvalidFileHeader)?;
@@ -1017,7 +1017,7 @@ impl<'a> Reader<'a> {
 
     /// Read whole document.
     pub fn read(mut self, filter_func: Option<FilterFunc>) -> Result<Document> {
-        let offset = self.buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0);
+        let offset = Self::header_offset(self.buffer);
         self.buffer = &self.buffer[offset..];
 
         // The document structure can be expressed in PEG as:
@@ -2425,6 +2425,12 @@ impl<'a> Reader<'a> {
     /// form a cross-reference stream starts with.
     fn starts_indirect_object(input: &[u8]) -> bool {
         Self::parse_object_header(input).is_some()
+    }
+
+    /// Where the `%PDF-x.y` header starts. Offsets in the file count from there, so other bytes
+    /// before it do not matter.
+    pub(crate) fn header_offset(buffer: &[u8]) -> usize {
+        buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0)
     }
 
     fn get_xref_start(buffer: &[u8]) -> Result<usize> {
