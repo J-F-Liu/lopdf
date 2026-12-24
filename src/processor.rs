@@ -31,7 +31,12 @@ impl Document {
     }
 
     /// Decompress PDF stream objects.
+    ///
+    /// An encrypted document stays as it is, because its streams have to be decrypted first.
     pub fn decompress(&mut self) {
+        if self.is_encrypted() {
+            return;
+        }
         for object in self.objects.values_mut() {
             if let Object::Stream(stream) = object {
                 let _ = stream.decompress();
@@ -65,7 +70,13 @@ impl Document {
     }
 
     /// Prune all unused objects.
+    ///
+    /// Nothing is pruned from a document whose object streams are still encrypted, because they
+    /// can hold the only references to an object.
     pub fn prune_objects(&mut self) -> Vec<ObjectId> {
+        if self.has_locked_object_streams() {
+            return Vec::new();
+        }
         let refs = self.traverse_objects_inner(|_| {});
         let ids: Vec<ObjectId> = self
             .objects

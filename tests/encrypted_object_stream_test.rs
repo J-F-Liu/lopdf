@@ -166,6 +166,21 @@ fn save_modern_writes_no_object_stream_when_encrypted() {
     );
 }
 
+/// The document has the objects of the streams it was loaded from, which are not locked.
+#[test]
+fn encrypt_drops_the_object_streams_of_the_loaded_file() {
+    let mut file = Vec::new();
+    sample_document().save_modern(&mut file).unwrap();
+    let mut doc = Document::load_mem(&file).unwrap();
+    encrypt_rc4_128(&mut doc);
+
+    let mut buffer = Vec::new();
+    doc.save_to(&mut buffer).unwrap();
+
+    assert!(!contains(&buffer, b"/ObjStm"));
+    assert_round_trips(&buffer, "loaded from object streams");
+}
+
 #[test]
 fn save_modern_still_uses_object_streams_when_not_encrypted() {
     let mut doc = sample_document();
