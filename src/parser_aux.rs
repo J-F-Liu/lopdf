@@ -1858,6 +1858,91 @@ mod tests {
         doc
     }
 
+    /// A page that shows `shown` in a font with the given `/Encoding` and embedded Type 1 `program`.
+    fn doc_with_type1_font(shown: &[u8], encoding: Option<crate::Object>, program: crate::Stream) -> crate::Document {
+        let mut doc = doc_with_simple_font(shown, None);
+        let program = doc.add_object(program);
+        let descriptor = doc.add_object(dictionary! { "Type" => "FontDescriptor", "FontFile" => program });
+        let mut dictionaries = doc.objects.values_mut().filter_map(|object| object.as_dict_mut().ok());
+        let font = dictionaries.find(|dict| dict.has_type(b"Font")).unwrap();
+        font.set("FontDescriptor", descriptor);
+        font.remove(b"Encoding");
+        if let Some(encoding) = encoding {
+            font.set("Encoding", encoding);
+        }
+        doc
+    }
+
+    /// ISO 32000-1, Tables 111 and 114: an embedded Type 1 font that names no encoding, or no base
+    /// for its `/Differences`, has the encoding in its font program. TeX fonts have ligatures there.
+    #[test]
+    fn extract_text_reads_the_encoding_of_an_embedded_type1_font() {
+        use crate::{Object, Stream};
+
+        // Most encodings end in the first 2 KB of the program, but not all.
+        for comment in [100, 3000] {
+            let mut program = format!(
+                "%!PS-AdobeFont-1.0: CMR10\n%{}\n/Encoding 256 array\n0 1 255 {{1 index exch /.notdef put}} for\n\
+                dup 12 /fi put\ndup 124 /emdash put\nreadonly def\ncurrentfile eexec\n",
+                " ".repeat(comment)
+            )
+            .into_bytes();
+            program.extend([0xAA; 100_000]);
+            let mut program = Stream::new(dictionary! {}, program);
+            program.compress().unwrap();
+
+            for (encoding, text) in [
+                (Some(Object::from("WinAnsiEncoding")), "rst|A"),
+                (None, "\u{FB01}rst\u{2014}A"),
+                (
+                    Some(dictionary! { "Differences" => vec![65.into(), "B".into()] }.into()),
+                    "\u{FB01}rst\u{2014}B",
+                ),
+            ] {
+                let doc = doc_with_type1_font(b"\x0Crst|A", encoding, program.clone());
+                assert_eq!(doc.extract_text(&[1]).unwrap().trim(), text);
+                // The limit is less than the size of the font program, which is not needed in full.
+                assert_eq!(doc.extract_text_with_limit(&[1], 4096).unwrap().trim(), text);
+            }
+        }
+    }
+
+    /// An embedded Type 1 font that uses StandardEncoding, or that cannot be decoded, changes nothing.
+    #[test]
+    fn embedded_type1_font_without_its_own_encoding_is_ignored() {
+        use crate::{Encoding, Stream};
+
+        let standard = Stream::new(dictionary! {}, b"/Encoding StandardEncoding def\n".to_vec());
+        let doc = doc_with_type1_font(b"A", None, standard);
+        let mut dictionaries = doc.objects.values().filter_map(|object| object.as_dict().ok());
+        let font = dictionaries.find(|dict| dict.has_type(b"Font")).unwrap();
+        assert!(matches!(font.get_font_encoding(&doc), Ok(Encoding::OneByteEncoding(_))));
+
+        let unknown = Stream::new(dictionary! { "Filter" => "Unknown" }, vec![]);
+        let encoding = dictionary! { "Differences" => vec![65.into(), "B".into()] };
+        let doc = doc_with_type1_font(b"A", Some(encoding.into()), unknown);
+        assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "B");
+    }
+
+    /// A font program with an unusual filter is decoded in full, so a bomb in it is rejected like
+    /// one in a `/ToUnicode` CMap.
+    #[test]
+    fn extract_text_with_limit_rejects_type1_font_bomb() {
+        use crate::{DecompressError, Error, Stream};
+
+        // Each two bytes decode to 128 zeros, which gives 8 MiB.
+        let bomb = [0x81, 0].repeat(BOMB_MIB / 16);
+        let program = Stream::new(dictionary! { "Filter" => "RunLengthDecode" }, bomb);
+        let doc = doc_with_type1_font(b"A", None, program);
+
+        match doc.extract_text_with_limit(&[1], 4 * BOMB_MIB).map(|s| s.len()) {
+            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { limit })) => {
+                assert_eq!(limit, 4 * BOMB_MIB);
+            }
+            other => panic!("expected MemoryLimitExceeded from Type 1 font bomb, got {other:?}"),
+        }
+    }
+
     /// ISO 32000-1 §9.10.2 — `/ToUnicode` is the first method for mapping a code to
     /// Unicode, so it wins over `/Encoding`. A code the CMap leaves out still comes
     /// from `/Encoding`.

@@ -2,6 +2,7 @@ use crate::encodings;
 use crate::encodings::cmap::ToUnicodeCMap;
 use crate::encodings::{Differences, Encoding, Glyph};
 use crate::error::DecompressError;
+use crate::parser::type1_parser;
 use crate::{Document, Error, Result};
 use indexmap::IndexMap;
 use log::warn;
@@ -451,8 +452,8 @@ impl Dictionary {
         }
 
         // Not yet handled: TrueType cmap tables; DescendantFonts in CID-Keyed fonts;
-        // predefined CJK CMAPs other than those in SimpleEncoding; and the fallback
-        // font when `BaseEncoding` is undefined (Table 114, 9.6.6.1).
+        // predefined CJK CMAPs other than those in SimpleEncoding; and the built-in
+        // encoding of a CFF font program or of a font that is not embedded (Table 114, 9.6.6.1).
         let result = (|| {
             // A ToUnicode CMap is the first method for mapping character codes to Unicode
             // (ISO 32000-1, 9.10.2), so it wins over /Encoding; /Encoding is used when the
@@ -475,7 +476,7 @@ impl Dictionary {
                 return self.get_base_encoding(object, doc, limit);
             }
 
-            Ok(Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING))
+            self.implicit_encoding(doc, limit)
         })();
 
         match result {
@@ -580,7 +581,7 @@ impl Dictionary {
 
                     let base = match base {
                         Some(base) => base,
-                        None => Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING),
+                        None => self.implicit_encoding(doc, limit)?,
                     };
 
                     let differences = match dict.get_deref(b"Differences", doc) {
@@ -596,6 +597,37 @@ impl Dictionary {
                 }
             }
         }
+    }
+
+    /// The encoding of a simple font whose dictionary names none: the one that an embedded Type 1
+    /// font program holds (ISO 32000-1, Tables 111 and 114), or else StandardEncoding.
+    fn implicit_encoding<'a>(&'a self, doc: &'a Document, limit: Option<usize>) -> Result<Encoding<'a>> {
+        let standard = Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING);
+        let Ok(program) = self
+            .get_deref(b"FontDescriptor", doc)
+            .and_then(Object::as_dict)
+            .and_then(|descriptor| descriptor.get_deref(b"FontFile", doc))
+            .and_then(Object::as_stream)
+        else {
+            return Ok(standard);
+        };
+
+        // The encoding is in the clear text that starts the program. In most fonts it ends in the
+        // first 2 KB, and decoding is the slow part.
+        for len in [2 * 1024, 16 * 1024] {
+            let start = match program.plain_content_start(len, limit) {
+                Ok(start) => start,
+                Err(err @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(err),
+                Err(_) => break,
+            };
+            if let Some(differences) = type1_parser::encoding_differences(&start) {
+                if differences.is_empty() {
+                    break;
+                }
+                return Ok(Encoding::Differences(self.differences(doc, standard, &differences)?));
+            }
+        }
+        Ok(standard)
     }
 
     fn base_encoding<'a>(&'a self, doc: &'a Document, name: &'a [u8], limit: Option<usize>) -> Result<Encoding<'a>> {
@@ -907,6 +939,25 @@ impl Stream {
     /// already exceeds the limit is rejected too.
     pub fn get_plain_content_with_limit(&self, max_output: usize) -> Result<Vec<u8>> {
         self.decode_filters(Some(max_output))
+    }
+
+    /// The plain content, of which the caller needs the first `len` bytes. Content that has no filter,
+    /// or only the usual FlateDecode, is read no further than that, and no further than `limit`.
+    fn plain_content_start(&self, len: usize, limit: Option<usize>) -> Result<Vec<u8>> {
+        use flate2::{Decompress, FlushDecompress};
+
+        let len = limit.map_or(len, |limit| limit.min(len));
+        match self.filters().as_deref() {
+            Ok([b"FlateDecode" | b"Fl"]) => {
+                let mut start = Vec::with_capacity(len);
+                // This writes no more than the capacity of `start`. It can fail for a longer or a
+                // damaged stream, but the bytes before that are good.
+                let _ = Decompress::new(true).decompress_vec(&self.content, &mut start, FlushDecompress::Finish);
+                Ok(start)
+            }
+            Ok([_, ..]) => self.decode_filters(limit),
+            _ => Ok(self.content[..len.min(self.content.len())].to_vec()),
+        }
     }
 
     pub fn compress(&mut self) -> Result<()> {
@@ -1755,6 +1806,24 @@ mod test {
                 .expect("limit equal to content length"),
             content
         );
+    }
+
+    #[test]
+    fn plain_content_start_reads_no_more_than_needed() {
+        let content = b"0123456789".repeat(100);
+        let plain = Stream::new(crate::dictionary! {}, content.clone());
+        let mut flate = plain.clone();
+        flate.compress().unwrap();
+
+        for stream in [&plain, &flate] {
+            for (len, limit, read) in [(20, None, 20), (20, Some(5), 5), (20, Some(0), 0), (2000, None, 1000)] {
+                assert_eq!(stream.plain_content_start(len, limit).unwrap(), content[..read]);
+            }
+        }
+
+        // A wrong checksum does not matter, as elsewhere.
+        *flate.content.last_mut().unwrap() ^= 0xFF;
+        assert_eq!(flate.plain_content_start(2000, None).unwrap(), content);
     }
 
     #[test]
