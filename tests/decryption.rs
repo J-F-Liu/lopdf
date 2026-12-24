@@ -436,3 +436,184 @@ fn test_was_encrypted_method() {
         "encryption_state not set when auth failed"
     );
 }
+
+fn locked_bytes() -> Vec<u8> {
+    let mut doc = document_with_pages(&["locked"]);
+    encrypt(&mut doc, "owner", "user");
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn test_decrypt_after_load_without_password() {
+    let bytes = locked_bytes();
+    let expected = Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password("user")).unwrap();
+
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    assert!(doc.is_encrypted());
+    doc.decrypt("user").unwrap();
+
+    assert_eq!(format!("{:?}", doc.objects), format!("{:?}", expected.objects));
+}
+
+#[test]
+fn test_decrypt_after_load_with_a_filter_that_drops_dictionaries() {
+    fn only_streams(id: (u32, u16), object: &mut Object) -> Option<((u32, u16), Object)> {
+        object.as_stream().is_ok().then(|| (id, object.clone()))
+    }
+    let options = lopdf::LoadOptions {
+        filter: Some(only_streams),
+        ..Default::default()
+    };
+
+    let mut doc = Document::load_mem_with_options(&locked_bytes(), options).unwrap();
+    doc.decrypt("user").unwrap();
+
+    let content = doc.objects.values().find_map(|object| object.as_stream().ok()).unwrap();
+    assert!(content.content.windows(8).any(|window| window == b"(locked)"));
+}
+
+/// PDF syntax for the few object types in the file below.
+fn syntax(object: &Object) -> Vec<u8> {
+    match object {
+        Object::Integer(value) => value.to_string().into_bytes(),
+        Object::Boolean(value) => value.to_string().into_bytes(),
+        Object::Name(name) => [b"/".as_slice(), name].concat(),
+        Object::String(bytes, _) => {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+            format!("<{hex}>").into_bytes()
+        }
+        Object::Reference((number, generation)) => format!("{number} {generation} R").into_bytes(),
+        Object::Array(items) => {
+            let items: Vec<_> = items.iter().map(syntax).collect();
+            [b"[".as_slice(), &items.join(&b' '), b"]"].concat()
+        }
+        Object::Dictionary(dict) => {
+            let entries: Vec<_> = dict
+                .iter()
+                .map(|(key, value)| [b"/".as_slice(), key, b" ", &syntax(value)].concat())
+                .collect();
+            [b"<<".as_slice(), &entries.join(&b' '), b">>"].concat()
+        }
+        other => panic!("no syntax for {other:?}"),
+    }
+}
+
+/// An encrypted file with an incremental update, as a viewer appends it: the
+/// update holds a new copy of object 5 in a second object stream, and frees
+/// object 6.
+fn locked_bytes_with_an_updated_object_stream() -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let id = Object::string_literal(b"0123456789abcdef");
+    doc.trailer.set("ID", vec![id.clone(), id]);
+    let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 {
+        document: &doc,
+        owner_password: "owner",
+        user_password: "user",
+        key_length: 128,
+        permissions: lopdf::Permissions::all(),
+    })
+    .unwrap();
+
+    let object_stream = |number: u32, members: &[(u32, &str)]| {
+        let mut index = String::new();
+        let mut body = String::new();
+        for (member, value) in members {
+            index.push_str(&format!("{member} {} ", body.len()));
+            body.push_str(value);
+            body.push(' ');
+        }
+        let dict = dictionary! { "Type" => "ObjStm", "N" => members.len() as i64, "First" => index.len() as i64 };
+        let mut object = Object::Stream(Stream::new(dict, format!("{index}{body}").into_bytes()));
+        lopdf::encryption::encrypt_object(&state, (number, 0), &mut object).unwrap();
+        object
+    };
+
+    // `save_to` drops object and cross-reference streams, so the file is written by hand.
+    let write = |file: &mut Vec<u8>, number: u32, object: &Object| {
+        let offset = file.len();
+        file.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+        match object {
+            Object::Stream(stream) => {
+                let mut dict = stream.dict.clone();
+                dict.set("Length", stream.content.len() as i64);
+                file.extend(syntax(&Object::Dictionary(dict)));
+                file.extend_from_slice(b"stream\n");
+                file.extend_from_slice(&stream.content);
+                file.extend_from_slice(b"\nendstream");
+            }
+            other => file.extend(syntax(other)),
+        }
+        file.extend_from_slice(b"\nendobj\n");
+        offset as u32
+    };
+    let mut file = b"%PDF-1.5\n".to_vec();
+    // Entries are (type, offset or container, index).
+    let write_xref = |file: &mut Vec<u8>, number: u32, entries: &[(u32, u8, u32)], prev: Option<u32>| {
+        let offset = file.len() as u32;
+        let mut data = Vec::new();
+        let mut index = Vec::new();
+        for &(entry, kind, value) in entries.iter().chain([(number, 1, offset)].iter()) {
+            data.push(kind);
+            data.extend_from_slice(&value.to_be_bytes());
+            data.push(0);
+            index.extend([Object::from(entry as i64), 1.into()]);
+        }
+        let mut dict = dictionary! {
+            "Type" => "XRef",
+            "Size" => 11,
+            "W" => vec![1.into(), 4.into(), 1.into()],
+            "Index" => index,
+            "Root" => (1, 0),
+            "Encrypt" => (7, 0),
+            "ID" => doc.trailer.get(b"ID").unwrap().clone(),
+        };
+        if let Some(prev) = prev {
+            dict.set("Prev", prev as i64);
+        }
+        write(file, number, &Object::Stream(Stream::new(dict, data)));
+        offset
+    };
+
+    let catalog = Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => (2, 0) });
+    let pages = Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![], "Count" => 0 });
+    let catalog = write(&mut file, 1, &catalog);
+    let pages = write(&mut file, 2, &pages);
+    let first = write(&mut file, 3, &object_stream(3, &[(5, "(old)"), (6, "(deleted)")]));
+    let encrypt = write(&mut file, 7, &Object::Dictionary(state.encode().unwrap()));
+    let prev = write_xref(
+        &mut file,
+        8,
+        &[
+            (1, 1, catalog),
+            (2, 1, pages),
+            (3, 1, first),
+            (5, 2, 3),
+            (6, 2, 3),
+            (7, 1, encrypt),
+        ],
+        None,
+    );
+    file.extend_from_slice(format!("startxref\n{prev}\n%%EOF\n").as_bytes());
+
+    let second = write(&mut file, 9, &object_stream(9, &[(5, "(new)")]));
+    let last = write_xref(&mut file, 10, &[(5, 2, 9), (6, 0, 0), (9, 1, second)], Some(prev));
+    file.extend_from_slice(format!("startxref\n{last}\n%%EOF\n").as_bytes());
+    file
+}
+
+#[test]
+fn test_decrypt_skips_outdated_copies_in_object_streams() {
+    let bytes = locked_bytes_with_an_updated_object_stream();
+
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    doc.decrypt("user").unwrap();
+
+    assert_eq!(doc.get_object((5, 0)).unwrap().as_str().unwrap(), b"new");
+    assert!(doc.get_object((6, 0)).is_err(), "a deleted object came back");
+
+    let expected = Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password("user")).unwrap();
+    assert_eq!(expected.get_object((5, 0)).unwrap().as_str().unwrap(), b"new");
+    assert!(expected.get_object((6, 0)).is_err());
+}

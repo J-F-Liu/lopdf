@@ -1045,8 +1045,8 @@ impl<'a> Reader<'a> {
     /// in a file that lost or gained bytes that data can point past the objects it names, so the
     /// catalog or the root of the page tree does not load although the objects are all there.
     ///
-    /// An encrypted document that waits for its password has no objects to load yet, which is
-    /// not damage.
+    /// An encrypted document that waits for its password cannot read its object streams yet,
+    /// which is not damage.
     fn should_rebuild(&self, recovery: Option<XrefRecovery>) -> bool {
         let needs_password = self.document.trailer.has(b"Encrypt") && self.encryption_state.is_none();
         !self.strict && !self.force_reconstruct && !needs_password && recovery != Some(XrefRecovery::Reconstructed)
@@ -1116,7 +1116,10 @@ impl<'a> Reader<'a> {
         self.parse_encryption_dictionary()?;
 
         if self.authenticate_and_setup_encryption(false)?.is_none() {
-            return Ok(());
+            // Keep the objects, still encrypted, for `Document::decrypt`.
+            self.load_objects_raw(filter_func)?;
+            // The filter must not remove the dictionary that `decrypt` reads.
+            return self.parse_encryption_dictionary();
         }
 
         if let Some(ref state) = self.encryption_state {

@@ -3,7 +3,7 @@ use super::{Bookmark, Dictionary, Object, ObjectId};
 use crate::encryption::crypt_filters::*;
 use crate::encryption::{self, EncryptionState, PasswordAlgorithm};
 use crate::xobject::PdfImage;
-use crate::xref::{Xref, XrefRecovery, XrefType};
+use crate::xref::{Xref, XrefEntry, XrefRecovery, XrefType};
 use crate::{DecompressError, Error, Linearization, ObjectStream, Result, Stream};
 use log::debug;
 use std::cmp::max;
@@ -512,7 +512,7 @@ impl Document {
         // Add the objects from the object streams now that they have been decrypted.
         let mut object_streams = vec![];
 
-        for object in self.objects.values() {
+        for (&(container, _), object) in &self.objects {
             let Ok(stream) = object.as_stream() else {
                 continue;
             };
@@ -527,7 +527,15 @@ impl Document {
 
             // TODO: Is insert and replace intended behavior?
             // See https://github.com/J-F-Liu/lopdf/issues/160 for more info
-            object_streams.extend(obj_stream.objects);
+            // As when loading, a copy that the cross-reference table places elsewhere, or
+            // lists as free, is out of date.
+            object_streams.extend(obj_stream.objects.into_iter().filter(|((number, _), _)| {
+                match self.reference_table.get(*number) {
+                    Some(XrefEntry::Compressed { container: current, .. }) => *current == container,
+                    Some(XrefEntry::Free | XrefEntry::UnusableFree) => false,
+                    _ => true,
+                }
+            }));
         }
 
         // Only add entries, but never replace entries
