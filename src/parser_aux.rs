@@ -1,7 +1,7 @@
 use log::warn;
 
 use crate::{
-    DEFAULT_MAX_DECOMPRESSED_SIZE, Error, Result,
+    DEFAULT_MAX_DECOMPRESSED_SIZE, DecompressError, Error, Result,
     content::{Content, Operation},
     document::Document,
     encodings::Encoding,
@@ -11,9 +11,57 @@ use crate::{
 };
 use crate::{Dictionary, Object, ObjectId, Stream, parser};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{Cursor, Read},
+    rc::Rc,
 };
+
+/// The deepest chain of form XObjects that `extract_text` follows.
+const MAX_FORM_DEPTH: usize = 32;
+
+/// The resource dictionaries of a content stream, nearest first, and the encodings of
+/// their fonts.
+struct TextScope<'a> {
+    resources: Vec<&'a Dictionary>,
+    encodings: BTreeMap<Vec<u8>, Encoding<'a>>,
+}
+
+/// A form XObject, decoded once for a page however often the page draws it.
+struct TextForm<'a> {
+    content: Content<Vec<Operation>>,
+    size: usize,
+    /// `None` for a form without `/Resources`, which uses those of the stream that draws it.
+    scope: Option<TextScope<'a>>,
+}
+
+/// What `extract_text` carries from a page into the forms that it draws.
+struct TextState<'a> {
+    text: String,
+    chunks: Vec<Result<String>>,
+    /// The limit on the decompressed content of the page, and what is left of it.
+    limit: Option<usize>,
+    budget: Option<usize>,
+    /// `None` for a form that has no text to extract.
+    forms: HashMap<ObjectId, Option<Rc<TextForm<'a>>>>,
+    open_forms: Vec<ObjectId>,
+}
+
+impl TextState<'_> {
+    /// Count `size` bytes of content against the limit of the page.
+    fn charge(&mut self, size: usize) -> Result<()> {
+        if let Some(budget) = self.budget {
+            self.budget = Some(budget.checked_sub(size).ok_or_else(|| self.limit_error())?);
+        }
+        Ok(())
+    }
+
+    fn limit_error(&self) -> Error {
+        DecompressError::MemoryLimitExceeded {
+            limit: self.limit.unwrap_or(0),
+        }
+        .into()
+    }
+}
 
 impl Content<Vec<Operation>> {
     /// Decode content operations.
@@ -152,11 +200,35 @@ impl Document {
         };
         let content = Content::decode(&content_data)?;
 
+        let (resources, resource_ids) = self.get_page_resources(page_id)?;
+        let inherited = resource_ids.into_iter().filter_map(|id| self.get_dictionary(id).ok());
+        let scope = TextScope {
+            resources: resources.into_iter().chain(inherited).collect(),
+            encodings,
+        };
+        let mut state = TextState {
+            text: String::new(),
+            chunks: collected_chunks_and_errs,
+            limit,
+            budget: limit.map(|max| max.saturating_sub(content_data.len())),
+            forms: HashMap::new(),
+            open_forms: Vec::new(),
+        };
+        self.extract_content_text(&content.operations, &scope, None, TextLine::default(), &mut state)?;
+        if !state.text.is_empty() {
+            state.chunks.push(Ok(state.text));
+        }
+
+        Ok(state.chunks)
+    }
+
+    /// Extract the text of one content stream, that of a page or of a form XObject.
+    fn extract_content_text<'a, 's>(
+        &'a self, operations: &[Operation], scope: &'s TextScope<'a>, mut current_encoding: Option<&'s Encoding<'a>>,
+        mut line: TextLine, state: &mut TextState<'a>,
+    ) -> Result<()> {
         // each text with different encoding is extracted as separate chunk
-        let mut current_encoding = None;
-        let mut current_text = String::new();
-        let mut line = TextLine::default();
-        for operation in &content.operations {
+        for operation in operations {
             match operation.operator.as_ref() {
                 "BT" => {
                     line.matrix = IDENTITY;
@@ -178,7 +250,7 @@ impl Document {
                         }
                         line.translate(tx, ty);
                         if line.moved_to_new_line() {
-                            end_line(&mut current_text, &mut collected_chunks_and_errs);
+                            end_line(&mut state.text, &mut state.chunks);
                         }
                     }
                 }
@@ -186,7 +258,7 @@ impl Document {
                     if let Some(matrix) = operands_as_floats(&operation.operands) {
                         line.matrix = matrix;
                         if line.moved_to_new_line() {
-                            end_line(&mut current_text, &mut collected_chunks_and_errs);
+                            end_line(&mut state.text, &mut state.chunks);
                         }
                     }
                 }
@@ -203,23 +275,22 @@ impl Document {
                         .ok_or_else(|| Error::Syntax("missing font operand".to_string()))
                         .and_then(Object::as_name);
                     current_encoding = match current_font {
-                        Ok(font) => encodings.get(font),
+                        Ok(font) => scope.encodings.get(font),
                         Err(err) => {
-                            collected_chunks_and_errs.push(Err(err));
+                            state.chunks.push(Err(err));
                             None
                         }
                     };
 
-                    if !current_text.is_empty() {
-                        collected_chunks_and_errs.push(Ok(current_text));
-                        current_text = String::new();
+                    if !state.text.is_empty() {
+                        state.chunks.push(Ok(std::mem::take(&mut state.text)));
                     }
                 }
                 "Tj" | "TJ" => match current_encoding {
                     Some(encoding) => {
-                        let res = collect_text(&mut current_text, encoding, &operation.operands);
+                        let res = collect_text(&mut state.text, encoding, &operation.operands);
                         if let Err(err) = res {
-                            collected_chunks_and_errs.push(Err(err));
+                            state.chunks.push(Err(err));
                         }
                     }
                     None => warn!("Could not decode extracted text"),
@@ -229,12 +300,12 @@ impl Document {
                 "'" => match current_encoding {
                     Some(encoding) => {
                         line.next_line();
-                        if !current_text.ends_with('\n') {
-                            current_text.push('\n');
+                        if !state.text.ends_with('\n') {
+                            state.text.push('\n');
                         }
-                        let res = collect_text(&mut current_text, encoding, &operation.operands);
+                        let res = collect_text(&mut state.text, encoding, &operation.operands);
                         if let Err(err) = res {
-                            collected_chunks_and_errs.push(Err(err));
+                            state.chunks.push(Err(err));
                         }
                     }
                     None => warn!("Could not decode extracted text"),
@@ -244,13 +315,13 @@ impl Document {
                 "\"" => match current_encoding {
                     Some(encoding) => {
                         line.next_line();
-                        if !current_text.ends_with('\n') {
-                            current_text.push('\n');
+                        if !state.text.ends_with('\n') {
+                            state.text.push('\n');
                         }
                         if let Some(string_operand) = operation.operands.get(2) {
-                            let res = collect_text(&mut current_text, encoding, std::slice::from_ref(string_operand));
+                            let res = collect_text(&mut state.text, encoding, std::slice::from_ref(string_operand));
                             if let Err(err) = res {
-                                collected_chunks_and_errs.push(Err(err));
+                                state.chunks.push(Err(err));
                             }
                         }
                     }
@@ -260,20 +331,132 @@ impl Document {
                 // like the `ET` arm above.
                 "T*" => {
                     line.next_line();
-                    if !current_text.ends_with('\n') {
-                        current_text.push('\n');
+                    if !state.text.ends_with('\n') {
+                        state.text.push('\n');
                     }
                 }
-                "ET" if !current_text.ends_with('\n') => current_text.push('\n'),
+                "ET" if !state.text.ends_with('\n') => state.text.push('\n'),
                 "ET" => {}
+                // PDF 32000-1 §8.10: a form XObject is a content stream of its own, which
+                // starts with the graphics state at `Do`.
+                "Do" => {
+                    let name = operation.operands.first().and_then(|name| name.as_name().ok());
+                    if let Some((id, form)) = name.and_then(|name| self.find_form(&scope.resources, name)) {
+                        self.extract_form_text(id, form, scope, current_encoding, line, state)?;
+                    }
+                }
                 _ => {}
             }
         }
-        if !current_text.is_empty() {
-            collected_chunks_and_errs.push(Ok(current_text));
-        }
 
-        Ok(collected_chunks_and_errs)
+        Ok(())
+    }
+
+    /// The form XObject called `name` in the first of `resources` that has that name.
+    fn find_form<'a>(&'a self, resources: &[&'a Dictionary], name: &[u8]) -> Option<(ObjectId, &'a Stream)> {
+        let id = resources.iter().find_map(|resources| {
+            let xobjects = resources.get_deref(b"XObject", self).and_then(Object::as_dict);
+            xobjects
+                .and_then(|xobjects| xobjects.get(name))
+                .and_then(Object::as_reference)
+                .ok()
+        })?;
+        let stream = self.get_object(id).and_then(Object::as_stream).ok()?;
+        let subtype = stream.dict.get_deref(b"Subtype", self).and_then(Object::as_name);
+        subtype.is_ok_and(|subtype| subtype == b"Form").then_some((id, stream))
+    }
+
+    /// Extract the text of the form `id`. A form that cannot be read is skipped, so that it
+    /// does not fail a page whose own text can be read. The decompression limit still applies.
+    fn extract_form_text<'a, 's>(
+        &'a self, id: ObjectId, form: &'a Stream, parent: &'s TextScope<'a>,
+        current_encoding: Option<&'s Encoding<'a>>, line: TextLine, state: &mut TextState<'a>,
+    ) -> Result<()> {
+        if state.open_forms.len() >= MAX_FORM_DEPTH || state.open_forms.contains(&id) {
+            return Ok(());
+        }
+        let cached = match state.forms.get(&id) {
+            Some(cached) => cached.clone(),
+            None => {
+                let read = self.read_text_form(id, form, state)?;
+                state.forms.insert(id, read.clone());
+                read
+            }
+        };
+        let Some(form) = cached else {
+            return Ok(());
+        };
+        state.charge(form.size)?;
+
+        let first_new_chunk = state.chunks.len();
+        state.open_forms.push(id);
+        let scope = form.scope.as_ref().unwrap_or(parent);
+        let result = self.extract_content_text(&form.content.operations, scope, current_encoding, line, state);
+        state.open_forms.pop();
+        for chunk in state.chunks.split_off(first_new_chunk) {
+            match chunk {
+                Ok(text) => state.chunks.push(Ok(text)),
+                Err(err) => warn!("Could not extract text from form XObject {id:?}: {err}"),
+            }
+        }
+        result
+    }
+
+    fn read_text_form<'a>(
+        &'a self, id: ObjectId, form: &'a Stream, state: &mut TextState<'a>,
+    ) -> Result<Option<Rc<TextForm<'a>>>> {
+        let content = match state.budget {
+            Some(budget) => form.get_plain_content_with_limit(budget),
+            None => form.get_plain_content(),
+        };
+        if let Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) = content {
+            return Err(state.limit_error());
+        }
+        let (content, size) = match content.and_then(|data| Ok((Content::decode(&data)?, data.len()))) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                warn!("Could not read form XObject {id:?}: {err}");
+                return Ok(None);
+            }
+        };
+        // A form that only draws graphics costs its size once, however often it is drawn.
+        let may_show_text = content
+            .operations
+            .iter()
+            .any(|operation| matches!(operation.operator.as_str(), "Tj" | "TJ" | "'" | "\"" | "Do"));
+        if !may_show_text {
+            state.charge(size)?;
+            return Ok(None);
+        }
+        let resources = form.dict.get_deref(b"Resources", self).and_then(Object::as_dict);
+        let scope = resources.ok().map(|resources| self.form_scope(resources, state.limit));
+        Ok(Some(Rc::new(TextForm { content, size, scope })))
+    }
+
+    fn form_scope<'a>(&'a self, resources: &'a Dictionary, limit: Option<usize>) -> TextScope<'a> {
+        let fonts = resources.get_deref(b"Font", self).and_then(Object::as_dict);
+        let encodings = fonts
+            .into_iter()
+            .flat_map(|fonts| fonts.iter())
+            .filter_map(|(name, font)| {
+                let font = self.dereference(font).and_then(|(_, font)| font.as_dict()).ok()?;
+                let encoding = match limit {
+                    Some(max) => font.get_font_encoding_with_limit(self, max),
+                    None => font.get_font_encoding(self),
+                };
+                match encoding {
+                    Ok(encoding) => Some((name.clone(), encoding)),
+                    Err(err) => {
+                        warn!("Could not read the encoding of a form's font: {err}");
+                        None
+                    }
+                }
+            })
+            .collect();
+        TextScope {
+            resources: vec![resources],
+            encodings,
+        }
     }
 
     pub fn replace_text(
@@ -422,6 +605,7 @@ const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// The text line matrix, font size and leading that `extract_text` follows to tell
 /// where the text moves to a new line (PDF 32000-1 §9.4.2), and where the current line's
 /// baseline starts.
+#[derive(Clone, Copy)]
 struct TextLine {
     matrix: [f64; 6],
     font_size: f64,
@@ -1834,6 +2018,133 @@ mod tests {
             );
             Object::Reference(doc.add_object(stream))
         });
+    }
+
+    fn text_object(text: &str) -> Vec<crate::content::Operation> {
+        vec![op("BT", vec![]), show(text), op("ET", vec![])]
+    }
+
+    fn page_drawing(names: &[&str]) -> Vec<crate::content::Operation> {
+        let mut operations = vec![op("Tf", vec!["F1".into(), 12.into()])];
+        operations.extend(text_object("page"));
+        operations.extend(names.iter().map(|&name| op("Do", vec![name.into()])));
+        operations
+    }
+
+    /// Add a form XObject to `doc` that shows `operations` and has `resources`.
+    fn add_form(
+        doc: &mut crate::Document, operations: Vec<crate::content::Operation>, resources: Option<crate::Dictionary>,
+    ) -> crate::ObjectId {
+        let mut dict = dictionary! { "Type" => "XObject", "Subtype" => "Form" };
+        if let Some(resources) = resources {
+            dict.set("Resources", resources);
+        }
+        let content = crate::content::Content { operations }.encode().unwrap();
+        doc.add_object(crate::Stream::new(dict, content))
+    }
+
+    fn add_to_page(doc: &mut crate::Document, name: &str, form: crate::ObjectId) {
+        let page_id = doc.page_iter().next().unwrap();
+        doc.add_xobject(page_id, name, form).unwrap();
+    }
+
+    /// PDF 32000-1 §8.10: the text of a form is part of the page. A form reads its own
+    /// resources, where `F1` can be another font, and one without `/Resources` reads those of
+    /// the stream that draws it.
+    #[test]
+    fn extract_text_reads_form_xobjects() {
+        let mut doc = crate::creator::tests::create_document_with_operations(page_drawing(&["A", "B"]));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+            "Encoding" => dictionary! {
+                "Differences" => vec![97.into(), "x".into(), "y".into(), "z".into()],
+            },
+        });
+        let inner = add_form(&mut doc, text_object("inner"), None);
+        let mut own = vec![op("Tf", vec!["F1".into(), 12.into()])];
+        own.extend(text_object("abc"));
+        let resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+        let own = add_form(&mut doc, own, Some(resources));
+        let mut inherited = text_object("inherited");
+        inherited.push(op("Do", vec!["Inner".into()]));
+        let inherited = add_form(&mut doc, inherited, None);
+        add_to_page(&mut doc, "A", own);
+        add_to_page(&mut doc, "B", inherited);
+        add_to_page(&mut doc, "Inner", inner);
+
+        assert_eq!(doc.extract_text(&[1]).unwrap(), "page\nxyz\ninherited\ninner\n");
+    }
+
+    #[test]
+    fn extract_text_follows_form_xobjects_to_a_limited_depth_without_cycles() {
+        let mut doc = crate::creator::tests::create_document_with_operations(page_drawing(&["Loop", "Deep"]));
+        let looping = doc.new_object_id();
+        let mut operations = text_object("once");
+        operations.push(op("Do", vec!["Loop".into()]));
+        let content = crate::content::Content { operations }.encode().unwrap();
+        let dict = dictionary! { "Type" => "XObject", "Subtype" => "Form" };
+        doc.objects.insert(looping, crate::Stream::new(dict, content).into());
+
+        let mut next = None;
+        for level in (0..super::MAX_FORM_DEPTH + 8).rev() {
+            let mut operations = text_object(&level.to_string());
+            operations.push(op("Do", vec!["Next".into()]));
+            let resources = next.map(|next: crate::ObjectId| {
+                dictionary! { "XObject" => dictionary! { "Next" => next } }
+            });
+            next = Some(add_form(&mut doc, operations, resources));
+        }
+        add_to_page(&mut doc, "Loop", looping);
+        add_to_page(&mut doc, "Deep", next.unwrap());
+
+        let levels: String = (0..super::MAX_FORM_DEPTH).map(|level| format!("{level}\n")).collect();
+        assert_eq!(doc.extract_text(&[1]).unwrap(), format!("page\nonce\n{levels}"));
+    }
+
+    /// Every draw of a form with text counts against the limit of the page, so that forms
+    /// that draw each other cannot make the work grow without end. A form that only draws
+    /// graphics, such as a logo, counts once.
+    #[test]
+    fn extract_text_counts_form_xobjects_against_the_limit() {
+        let mut doc = crate::creator::tests::create_document_with_operations(page_drawing(&["A"; 10]));
+        let form = add_form(&mut doc, text_object(&"x".repeat(1000)), None);
+        add_to_page(&mut doc, "A", form);
+        let mut drawing_graphics = crate::creator::tests::create_document_with_operations(page_drawing(&["G"; 10]));
+        let lines = vec![op("m", vec![0.into(), 0.into()]); 500];
+        let graphics = add_form(&mut drawing_graphics, lines, None);
+        add_to_page(&mut drawing_graphics, "G", graphics);
+
+        assert_eq!(drawing_graphics.extract_text_with_limit(&[1], 5000).unwrap(), "page\n");
+        assert_eq!(doc.extract_text_with_limit(&[1], 20_000).unwrap().len(), 5 + 10 * 1001);
+        for limit in [500, 5000] {
+            let error = doc.extract_text_with_limit(&[1], limit).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::Error::Decompress(crate::DecompressError::MemoryLimitExceeded { limit: l }) if l == limit
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    /// A form that cannot be read, or a bad operand in one, must not lose the text that the
+    /// page has without it.
+    #[test]
+    fn extract_text_skips_what_it_cannot_read_in_a_form_xobject() {
+        let mut doc = crate::creator::tests::create_document_with_operations(page_drawing(&["A", "B", "A"]));
+        let dict = dictionary! { "Type" => "XObject", "Subtype" => "Form", "Filter" => "DCTDecode" };
+        let unreadable = doc.add_object(crate::Stream::new(dict, b"not a jpeg".to_vec()));
+        let mut operations = vec![op("Tf", vec![])];
+        operations.extend(text_object("lost"));
+        let bad_operand = add_form(&mut doc, operations, None);
+        add_to_page(&mut doc, "A", unreadable);
+        add_to_page(&mut doc, "B", bad_operand);
+
+        // The `ET` of the form with the bad operand still ends a line.
+        assert_eq!(doc.extract_text(&[1]).unwrap(), "page\n\n");
     }
 }
 
