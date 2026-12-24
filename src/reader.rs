@@ -400,6 +400,48 @@ impl DecompressionBudget {
         }
     }
 
+    /// Decode a stream after loading, charging its decoded bytes to this same budget.
+    /// Both the caller's per-stream maximum and the shared remaining allowance apply.
+    pub fn decode_stream(&self, stream: &Stream, max_output: usize) -> Result<Vec<u8>> {
+        self.decode(Some(max_output), |limit, produced| {
+            stream.decode_filters_tracked(limit, produced)
+        })
+    }
+
+    /// Run `decode(limit, produced)` under the shared byte budget, charging completed output
+    /// on success and the bytes emitted in `produced` on failure.
+    fn decode(
+        &self, max_output: Option<usize>, decode: impl FnOnce(Option<usize>, &mut usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        // Serialize decoders sharing a budget so concurrent streams cannot each exceed `remaining`.
+        let mut allowance = self.remaining.lock().unwrap();
+        let remaining = allowance.ok_or_else(|| self.limit_error())?;
+        let limit = max_output.map_or(remaining, |limit| limit.min(remaining));
+        let mut produced = 0usize;
+        match decode(Some(limit), &mut produced) {
+            Ok(decoded) => {
+                *allowance = remaining.checked_sub(decoded.len());
+                allowance.ok_or_else(|| self.limit_error())?;
+                Ok(decoded)
+            }
+            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) if limit == remaining => {
+                *allowance = None;
+                Err(self.limit_error())
+            }
+            // Charge failed work by bytes produced rather than wiping out the whole budget.
+            Err(error) => match remaining.checked_sub(produced) {
+                Some(left) => {
+                    *allowance = Some(left);
+                    Err(error)
+                }
+                None => {
+                    *allowance = None;
+                    Err(self.limit_error())
+                }
+            },
+        }
+    }
+
     fn limit_error(&self) -> Error {
         DecompressError::MemoryLimitExceeded { limit: self.limit }.into()
     }
@@ -695,41 +737,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Run `decode(limit, produced)` under the shared byte budget, charging completed output
-    /// on success and the bytes emitted in `produced` on failure.
     fn decode_with_budget(&self, decode: impl FnOnce(Option<usize>, &mut usize) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
         let Some(budget) = &self.decompression_budget else {
             return decode(self.max_decompressed_size, &mut 0);
         };
-        // Serialize decoders sharing a budget so concurrent streams cannot each exceed `remaining`.
-        let mut allowance = budget.remaining.lock().unwrap();
-        let remaining = allowance.ok_or_else(|| budget.limit_error())?;
-        let limit = self
-            .max_decompressed_size
-            .map_or(remaining, |limit| limit.min(remaining));
-        let mut produced = 0usize;
-        match decode(Some(limit), &mut produced) {
-            Ok(decoded) => {
-                *allowance = remaining.checked_sub(decoded.len());
-                allowance.ok_or_else(|| budget.limit_error())?;
-                Ok(decoded)
-            }
-            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) if limit == remaining => {
-                *allowance = None;
-                Err(budget.limit_error())
-            }
-            // Charge failed work by bytes produced rather than wiping out the whole budget.
-            Err(error) => match remaining.checked_sub(produced) {
-                Some(left) => {
-                    *allowance = Some(left);
-                    Err(error)
-                }
-                None => {
-                    *allowance = None;
-                    Err(budget.limit_error())
-                }
-            },
-        }
+        budget.decode(self.max_decompressed_size, decode)
     }
 
     /// Record a `/Length` decompression limit error for the enclosing object parse on this thread.
