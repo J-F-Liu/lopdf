@@ -558,6 +558,21 @@ impl Document {
         self.add_xobject(page_id, img_name.as_bytes(), img_id)?;
 
         let mut content = self.get_and_decode_page_content(page_id)?;
+        // `position` is in page space, but content can end with another matrix or a clip in
+        // effect. Isolate it unless its own `q` and `Q` already do.
+        let mut depth = 0;
+        let changes_state = content.operations.iter().any(|operation| {
+            match operation.operator.as_str() {
+                "q" => depth += 1,
+                "Q" => depth -= 1,
+                _ => return depth == 0,
+            }
+            false
+        });
+        if changes_state {
+            content.operations.insert(0, Operation::new("q", vec![]));
+            content.operations.push(Operation::new("Q", vec![]));
+        }
         content.operations.push(Operation::new("q", vec![]));
         content.operations.push(Operation::new(
             "cm",
@@ -1079,6 +1094,35 @@ fn parse_integer_array(array: &Object) -> Result<Vec<i64>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn insert_image_ignores_the_matrix_the_content_leaves() {
+        use crate::content::{Content, Operation};
+        use crate::creator::tests::create_document_with_operations;
+        use crate::{Dictionary, Document, Stream};
+
+        // Skia, the PDF writer in Chrome, starts a page with this flip, without a `q` before it.
+        let flip = Operation::new(
+            "cm",
+            vec![1.into(), 0.into(), 0.into(), (-1).into(), 0.into(), 792.into()],
+        );
+        let mut doc = create_document_with_operations(vec![flip]);
+        let page_id = doc.page_iter().next().unwrap();
+        let operators = |doc: &Document| -> String {
+            let content = Content::decode(&doc.get_page_content(page_id)).unwrap();
+            let operators: Vec<_> = content.operations.into_iter().map(|op| op.operator).collect();
+            operators.join(" ")
+        };
+        let image = Stream::new(Dictionary::new(), vec![]);
+
+        doc.insert_image(page_id, image.clone(), (10.0, 20.0), (30.0, 40.0))
+            .unwrap();
+        assert_eq!(operators(&doc), "q cm Q q cm Do Q");
+
+        // The content is isolated now, so another image does not nest it deeper.
+        doc.insert_image(page_id, image, (50.0, 60.0), (30.0, 40.0)).unwrap();
+        assert_eq!(operators(&doc), "q cm Q q cm Do Q q cm Do Q");
+    }
+
     #[cfg(not(feature = "async"))]
     #[test]
     fn load_and_save() {
