@@ -1196,11 +1196,16 @@ impl<'a> Reader<'a> {
 
         for (obj_num, entry) in entries {
             match entry {
-                XrefEntry::Normal { offset, .. } => {
-                    if let Ok((obj_id, range)) = self.raw_object_range(offset as usize, &endobjs) {
+                XrefEntry::Normal { offset, generation } => match self.raw_object_range(offset as usize, &endobjs) {
+                    Ok((obj_id, range)) => {
+                        if self.strict && obj_id != (obj_num, generation) {
+                            return Err(Error::ObjectIdMismatch);
+                        }
                         self.raw_ranges.insert(obj_id, range);
                     }
-                }
+                    Err(error) if self.strict => return Err(error),
+                    Err(_) => {}
+                },
                 XrefEntry::Compressed { container, index } => {
                     // Store compressed object info for later processing
                     object_streams.push((obj_num, container, index));
@@ -1238,12 +1243,18 @@ impl<'a> Reader<'a> {
 
                 let (id, mut obj) = match self.parse_raw_object(&self.buffer[range]) {
                     Ok(parsed) => parsed,
-                    Err(error) if is_load_limit_error(&error) => return Err(error),
+                    Err(error) if is_load_limit_error(&error) || self.strict => return Err(error),
                     Err(_) => continue,
                 };
+                if self.strict && id != obj_id {
+                    return Err(Error::ObjectIdMismatch);
+                }
 
-                // Keep the partial object, but do not drop the error silently.
+                // Keep the partial object in lenient mode, but fail in strict mode.
                 if let Err(error) = encryption::decrypt_object(state, obj_id, &mut obj) {
+                    if self.strict {
+                        return Err(Error::Decryption(error));
+                    }
                     log::warn!("object {obj_id:?} could not be fully decrypted: {error}");
                 }
 
@@ -1389,7 +1400,7 @@ impl<'a> Reader<'a> {
             {
                 return Err(counter.limit_error());
             }
-            if let XrefEntry::Normal { offset, .. } = *entry {
+            if let XrefEntry::Normal { offset, generation } = *entry {
                 let (first_id, last_id) = offset_entries.get(&offset).copied().unwrap_or((id, id));
                 let (is_first, is_last) = (id == first_id, id == last_id);
                 if !is_first && !is_last {
@@ -1400,11 +1411,12 @@ impl<'a> Reader<'a> {
                 let next_index = normal_offsets.partition_point(|&next| next <= offset);
                 let next_object = normal_offsets.get(next_index).copied();
                 let end = self.object_end(offset, next_object);
-                let result = self.read_object_to(offset, end, None, &mut HashSet::new());
+                let expected_id = self.strict.then_some((id, generation));
+                let result = self.read_object_to(offset, end, expected_id, &mut HashSet::new());
                 let (object_id, mut object) = match result {
                     Ok(obj) => obj,
                     // Resource limits apply even when malformed objects may be skipped.
-                    Err(e) if is_load_limit_error(&e) => return Err(e),
+                    Err(e) if is_load_limit_error(&e) || matches!(e, Error::ObjectIdMismatch) => return Err(e),
                     Err(e) => {
                         if is_encrypted {
                             // Non-fatal even in strict mode: an encrypted object does not
