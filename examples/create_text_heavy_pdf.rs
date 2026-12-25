@@ -185,14 +185,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  - text_heavy_traditional.pdf");
     println!("  - text_heavy_compressed.pdf");
 
-    // Analyze the compressed PDF. Loading expands any object streams into
-    // regular objects, so check the raw bytes for /ObjStm instead.
+    // ObjStm containers stay in `objects` as streams after loading their members.
     println!("\nAnalyzing compressed PDF:");
-    let raw = std::fs::read("text_heavy_compressed.pdf")?;
-    let has_objstm = raw.windows(7).any(|window| window == b"/ObjStm");
+    let compressed_doc = load_document("text_heavy_compressed.pdf")?;
+    let has_objstm = compressed_doc
+        .objects
+        .values()
+        .any(|obj| obj.type_name().is_ok_and(|name| name == b"ObjStm"));
     println!("Uses object streams: {}", has_objstm);
 
-    let compressed_doc = load_document("text_heavy_compressed.pdf")?;
     let has_outline = compressed_doc
         .catalog()
         .map(|catalog| catalog.has(b"Outlines"))

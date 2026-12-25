@@ -1,5 +1,7 @@
 #![cfg(not(feature = "async"))]
 
+mod utils;
+
 use flate2::{Compression, write::ZlibEncoder};
 use lopdf::{
     DecompressionBudget, Document, EncryptionState, EncryptionVersion, Error, LoadOptions, Object, Permissions, Reader,
@@ -257,4 +259,150 @@ fn object_limit_applies_to_objects_read_one_at_a_time() {
         reader.get_object((5, 0), &mut HashSet::new()),
         Err(Error::ObjectLimitExceeded { limit: LIMIT })
     ));
+}
+
+fn classic_pdf_with_trailer(bodies: &[Vec<u8>], extra_trailer: &str) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        offsets.push(pdf.len());
+        writeln!(pdf, "{} 0 obj", index + 1).unwrap();
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    write!(pdf, "xref\n0 {}\n0000000000 65535 f \n", bodies.len() + 1).unwrap();
+    for offset in offsets {
+        writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+    }
+    write!(
+        pdf,
+        "trailer\n<< /Size {} /Root 1 0 R {extra_trailer} >>\nstartxref\n{xref}\n%%EOF\n",
+        bodies.len() + 1
+    )
+    .unwrap();
+    pdf
+}
+
+#[test]
+fn object_limit_counts_trailer_dictionary_values_and_arrays() {
+    let extra = format!("/Extra [{}]", vec!["0"; 50_000].join(" "));
+    let bytes = classic_pdf_with_trailer(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+        ],
+        &extra,
+    );
+
+    for force_reconstruct in [false, true] {
+        for strict in [false, true] {
+            let result = Document::load_mem_with_options(
+                &bytes,
+                LoadOptions {
+                    max_objects: Some(LIMIT),
+                    force_reconstruct,
+                    strict,
+                    ..LoadOptions::default()
+                },
+            );
+            assert!(
+                matches!(result, Err(Error::ObjectLimitExceeded { limit: LIMIT })),
+                "force_reconstruct={force_reconstruct}, strict={strict}: got {:?}",
+                result.map(|doc| doc.trailer.get(b"Extra").ok().cloned())
+            );
+        }
+    }
+
+    // The same load without a limit is valid.
+    assert!(Document::load_mem(&bytes).is_ok());
+}
+
+#[test]
+fn max_objects_is_shared_with_reconstruction_fallback() {
+    // Unreadable /Pages triggers reconstruction; both passes share one object allowance.
+    let limit = 60usize;
+    let mut bodies = vec![
+        b"<< /Type /Catalog /Pages 999 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+    ];
+    for number in 0..40 {
+        bodies.push(format!("{number}").into_bytes());
+    }
+    let bytes = classic_pdf_with_trailer(&bodies, "");
+
+    // One pass alone fits below the limit...
+    assert!(
+        Document::load_mem_with_options(
+            &bytes,
+            LoadOptions {
+                max_objects: Some(1_000),
+                force_reconstruct: true,
+                ..LoadOptions::default()
+            },
+        )
+        .is_ok()
+    );
+
+    // ...but both passes together must not exceed it.
+    let result = Document::load_mem_with_options(
+        &bytes,
+        LoadOptions {
+            max_objects: Some(limit),
+            ..LoadOptions::default()
+        },
+    );
+    assert!(
+        matches!(result, Err(Error::ObjectLimitExceeded { limit: 60 })),
+        "got {:?}",
+        result.map(|doc| doc.objects.len())
+    );
+}
+
+#[test]
+fn reconstruction_fallback_propagates_object_limit_refusals() {
+    // Pass 1 skips free object 50; reconstruction parses its 40-pair index, whose pre-check
+    // refusal must surface as ObjectLimitExceeded even through lenient fallback.
+    let index = "20 0 ".repeat(40);
+    let content = format!("{index}0");
+    let body50 = format!(
+        "<< /Type /ObjStm /N 40 /First {} /Length {} >>\nstream\n{content}\nendstream",
+        index.len(),
+        content.len()
+    )
+    .into_bytes();
+
+    let pdf = utils::numbered_pdf(
+        &[(1, b"<< /Type /Catalog /Pages 999 0 R >>".to_vec()), (50, body50)],
+        &[50],
+    );
+
+    for limit in [25usize, 40] {
+        // Direct reconstruction hits the same refusal and reports it...
+        let forced = Document::load_mem_with_options(
+            &pdf,
+            LoadOptions {
+                max_objects: Some(limit),
+                force_reconstruct: true,
+                ..LoadOptions::default()
+            },
+        );
+        assert!(matches!(forced, Err(Error::ObjectLimitExceeded { limit: l }) if l == limit));
+
+        // Automatic fallback must propagate the refusal too.
+        let result = Document::load_mem_with_options(
+            &pdf,
+            LoadOptions {
+                max_objects: Some(limit),
+                ..LoadOptions::default()
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::ObjectLimitExceeded { limit: l }) if l == limit),
+            "limit={limit}: got {:?}",
+            result.map(|doc| doc.objects.len())
+        );
+    }
+
+    assert!(Document::load_mem(&pdf).is_ok());
 }

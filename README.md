@@ -23,6 +23,7 @@ The PDF 2.0 specification is available [here](https://www.pdfa.org/announcing-no
 | --- | :---: | --- |
 | `chrono-clock` | ✅ | `chrono` plus its `clock` feature: conversions to and from `DateTime<Local>`, the reading machine's own zone. Brings `iana-time-zone` and its per-platform chain. |
 | `rayon` | ✅ | Parallel object-stream and cross-reference parsing. |
+| `saslprep` | ✅ | SASLprep (RFC 4013) for the passwords of AES-256 encryption (revisions 5 and 6), as ISO 32000-2 asks. Brings `stringprep` and the Unicode tables it normalizes with. |
 | `chrono` | | Conversions to and from `DateTime<FixedOffset>` and `DateTime<Utc>`, which is all a PDF date can express. Costs `chrono` and `num-traits`, nothing else. |
 | `jiff` | | Conversions to and from `jiff::ZonedDateTime` and `jiff::Timestamp`. Resolves named zones, so it needs a timezone database — bundled into the binary on Windows and on any wasm target. |
 | `time` | | Conversions to and from `time::OffsetDateTime` and `time::PrimitiveDateTime`. |
@@ -35,6 +36,8 @@ The PDF 2.0 specification is available [here](https://www.pdfa.org/announcing-no
 The date backends are alternatives, not layers: each supplies conversions for the same [`DateTime`] value, so enabling more than one only adds dependencies. Enabling none is supported too — `Object::as_datetime` needs no backend, and `DateTime::as_str` returns the raw date for a caller that would rather parse it itself.
 
 A PDF date states a fixed offset from UT and never a named zone (ISO 32000-1, 7.9.4), so `chrono` without `clock` is enough to read one faithfully. `chrono-clock` is the default only because it is what earlier versions gave you.
+
+Without `saslprep`, revision 5 and 6 passwords are used as given, so a caller that turns it off prepares them first. The Unicode tables are most of what it costs: in a wasm build they are about 70 KB gzipped, where a browser already has them. There, mapping non-ASCII spaces to a space, dropping the characters SASLprep maps to nothing, then `String.prototype.normalize("NFKC")` gives the same result for every password SASLprep accepts.
 
 ## Example Code
 

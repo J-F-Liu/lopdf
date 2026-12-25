@@ -104,8 +104,7 @@ impl ObjectStream {
                 let room = counter.remaining().saturating_mul(2).saturating_add(1);
                 let numbers: Vec<_> = numbers.take(room.saturating_add(1)).collect();
                 if numbers.len() > room {
-                    counter.charge(numbers.len() / 2);
-                    return Err(counter.limit_error());
+                    return Err(counter.refuse());
                 }
                 numbers
             }

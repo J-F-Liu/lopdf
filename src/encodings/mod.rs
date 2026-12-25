@@ -85,6 +85,25 @@ fn legacy_cjk_cmap_charset(name: &[u8]) -> Option<&'static encoding_rs::Encoding
     }
 }
 
+/// Encode text in the decoding charset, skipping characters it cannot represent.
+fn encode_legacy_cjk_cmap_text(charset: &'static encoding_rs::Encoding, text: &str, out: &mut Vec<u8>) {
+    use encoding_rs::EncoderResult;
+
+    let mut encoder = charset.new_encoder();
+    let mut input = text;
+    let mut buffer = [0u8; 1024];
+    loop {
+        let (result, read, written) = encoder.encode_from_utf8_without_replacement(input, &mut buffer, true);
+        out.extend_from_slice(&buffer[..written]);
+        input = &input[read..];
+        match result {
+            EncoderResult::InputEmpty => break,
+            EncoderResult::OutputFull => continue,
+            EncoderResult::Unmappable(ch) => log::warn!("Skipping character {ch:?} not in legacy CJK encoding"),
+        }
+    }
+}
+
 pub enum Encoding<'a> {
     OneByteEncoding(&'a CodedCharacterSet),
     SimpleEncoding(&'a [u8]),
@@ -220,9 +239,13 @@ impl Encoding<'_> {
                     }
                 }
             }
-            Self::SimpleEncoding(_) => {
-                debug!("Unknown encoding used to encode text {self:?}");
-                out.extend_from_slice(text.as_bytes());
+            Self::SimpleEncoding(name) => {
+                if let Some(charset) = legacy_cjk_cmap_charset(name) {
+                    encode_legacy_cjk_cmap_text(charset, text, out);
+                } else {
+                    debug!("Unknown encoding used to encode text {self:?}");
+                    out.extend_from_slice(text.as_bytes());
+                }
             }
             Self::Differences(differences) => {
                 differences.string_to_bytes(text, out);
@@ -320,9 +343,23 @@ mod tests {
             (b"ETen-B5-V", &[0xA4, 0xA4], "中"),
         ];
         for (name, bytes, expected) in cases {
-            let decoded = Encoding::SimpleEncoding(name).bytes_to_string(bytes);
+            let encoding = Encoding::SimpleEncoding(name);
+            let decoded = encoding.bytes_to_string(bytes);
             assert_eq!(decoded.unwrap(), expected, "{}", String::from_utf8_lossy(name));
+            assert_eq!(
+                encoding.string_to_bytes(expected),
+                bytes,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
         }
+    }
+
+    #[test]
+    fn legacy_cjk_predefined_cmaps_skip_unmappable_characters_on_encode() {
+        let encoding = Encoding::SimpleEncoding(b"KSCms-UHC-H");
+        let bytes = encoding.string_to_bytes("한😀글");
+        assert_eq!(encoding.bytes_to_string(&bytes).unwrap(), "한글");
     }
 
     #[test]

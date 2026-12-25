@@ -14,12 +14,16 @@ jobs:
             matrix:
                 name:
                     - stable
+                    - msrv
                     - beta
                     - nightly
                     - "feat: no default features"
                     - "feat: all features"
 
                 include:
+                    - name: msrv
+                      rust: "1.89"
+                      features: "--all-features"
                     - name: beta
                       rust: beta
                     - name: nightly

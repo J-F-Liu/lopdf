@@ -338,6 +338,13 @@ pub(crate) fn dictionary(input: ParserInput) -> NomResult<Dictionary> {
     _dictionary(crate::reader::MAX_NESTING_DEPTH, None)(input)
 }
 
+/// A dictionary and its values charged against `budget`, including the dictionary itself.
+pub(crate) fn dictionary_with_budget<'a>(input: ParserInput<'a>, budget: Budget<'_>) -> NomResult<'a, Dictionary> {
+    let (rest, dict) = _dictionary(crate::reader::MAX_NESTING_DEPTH, budget).parse(input)?;
+    charge(budget, input)?;
+    Ok((rest, dict))
+}
+
 fn _dictionary(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResult<Dictionary> {
     move |input| {
         delimited(
@@ -440,40 +447,40 @@ fn stream<'a>(
     input: ParserInput<'a>, i: ParserInput<'a>, dict: Dictionary, reader: &Reader,
     already_seen: &mut HashSet<ObjectId>, recover_length: bool, recovery_bound: Option<usize>,
 ) -> NomResult<'a, Object> {
-    if let Ok(length) = dict.get(b"Length").and_then(|value| {
-        if let Ok(id) = value.as_reference() {
-            reader.get_object(id, already_seen).and_then(|value| value.as_i64())
-        } else {
-            value.as_i64()
+    let invalid_length = || nom::Err::Failure(NomError::from_error_kind(i, ErrorKind::LengthValue));
+    let length = dict.get(b"Length").and_then(|value| match value.as_reference() {
+        Ok(id) => reader.get_object(id, already_seen).and_then(|obj| obj.as_i64()),
+        Err(_) => value.as_i64(),
+    });
+    let length = match length {
+        Ok(length) => length,
+        // Limit errors must not turn into lenient length recovery.
+        Err(Error::ObjectLimitExceeded { .. }) => return Err(invalid_length()),
+        Err(Error::Decompress(err @ error::DecompressError::MemoryLimitExceeded { .. })) => {
+            reader.record_stream_length_limit_error(&err);
+            return Err(invalid_length());
         }
-    }) {
-        if length < 0 {
-            // artificial error kind is created to allow descriptive nom errors
-            return Err(nom::Err::Failure(NomError::from_error_kind(i, ErrorKind::LengthValue)));
-        }
-        let Ok(length) = usize::try_from(length) else {
-            return Err(nom::Err::Failure(NomError::from_error_kind(i, ErrorKind::LengthValue)));
-        };
-        match terminated(take(length), pair(opt(eol), tag(&b"endstream"[..]))).parse(i) {
-            Ok((remaining, data)) => Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec())))),
-            Err(_) if recover_length && !reader.strict => {
-                // The scan must not cross into a neighbouring object, so it stops at the
-                // xref-derived bound: the first `i.len() - bound` bytes of `i`.
-                let scan_end = recovery_bound.map_or(i.len(), |bound| i.len().saturating_sub(bound));
-                let Some((remaining, data)) = recover_stream_length(&i[..scan_end]) else {
-                    return Err(nom::Err::Failure(NomError::from_error_kind(i, ErrorKind::LengthValue)));
-                };
-                log::warn!(
-                    "Stream Length is {length}, but the unambiguous object boundary gives {} bytes; using the recovered length.",
-                    data.len()
-                );
-                Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec()))))
-            }
-            Err(_) => Err(nom::Err::Failure(NomError::from_error_kind(i, ErrorKind::LengthValue))),
-        }
-    } else {
         // Return position relative to the start of the stream dictionary.
-        Ok((i, Object::Stream(Stream::with_position(dict, input.len() - i.len()))))
+        Err(_) => return Ok((i, Object::Stream(Stream::with_position(dict, input.len() - i.len())))),
+    };
+    let Ok(length) = usize::try_from(length) else {
+        return Err(invalid_length());
+    };
+    match terminated(take(length), pair(opt(eol), tag(&b"endstream"[..]))).parse(i) {
+        Ok((remaining, data)) => Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec())))),
+        Err(_) if recover_length && !reader.strict => {
+            // Stay within the xref-derived object boundary: the first `i.len() - bound` bytes.
+            let scan_end = recovery_bound.map_or(i.len(), |bound| i.len().saturating_sub(bound));
+            let Some((remaining, data)) = recover_stream_length(&i[..scan_end]) else {
+                return Err(invalid_length());
+            };
+            log::warn!(
+                "Stream Length is {length}, but the unambiguous object boundary gives {} bytes; using the recovered length.",
+                data.len()
+            );
+            Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec()))))
+        }
+        Err(_) => Err(invalid_length()),
     }
 }
 
@@ -594,10 +601,15 @@ fn _indirect_object<'a>(
         (space, opt(tag(&b"endobj"[..])), space),
     )
     .parse(i)
-    .map_err(|_| match reader.object_counter() {
-        // The parse stopped at the object limit, not at malformed input.
-        Some(counter) if counter.exceeded() => counter.limit_error(),
-        _ => Error::IndirectObject { offset },
+    .map_err(|_| {
+        if let Some(error) = reader.take_stream_length_limit_error() {
+            return Error::Decompress(error);
+        }
+        match reader.object_counter() {
+            // The parse stopped at the object limit, not at malformed input.
+            Some(counter) if counter.exceeded() => counter.limit_error(),
+            _ => Error::IndirectObject { offset },
+        }
     })?;
 
     offset_stream(&mut object, object_offset);
@@ -703,18 +715,26 @@ fn xref(input: ParserInput, strict: bool) -> NomResult<Xref> {
     .parse(input)
 }
 
-fn trailer(input: ParserInput) -> NomResult<Dictionary> {
-    delimited(pair(tag(&b"trailer"[..]), space), dictionary, space).parse(input)
+fn trailer<'a>(input: ParserInput<'a>, budget: Budget<'_>) -> NomResult<'a, Dictionary> {
+    delimited(
+        pair(tag(&b"trailer"[..]), space),
+        |i| dictionary_with_budget(i, budget),
+        space,
+    )
+    .parse(input)
 }
 
 pub fn xref_and_trailer(input: ParserInput, reader: &Reader) -> crate::Result<(Xref, Dictionary)> {
-    let xref_trailer = map(pair(|i| xref(i, reader.strict), trailer), |(mut xref, trailer)| {
-        xref.size = trailer
-            .get(b"Size")
-            .and_then(Object::as_i64)
-            .map_err(|_| error::ParseError::InvalidTrailer)? as u32;
-        Ok((xref, trailer))
-    });
+    let xref_trailer = map(
+        pair(|i| xref(i, reader.strict), |i| trailer(i, reader.object_counter())),
+        |(mut xref, trailer)| {
+            xref.size = trailer
+                .get(b"Size")
+                .and_then(Object::as_i64)
+                .map_err(|_| error::ParseError::InvalidTrailer)? as u32;
+            Ok((xref, trailer))
+        },
+    );
     alt((
         xref_trailer,
         (|input| {

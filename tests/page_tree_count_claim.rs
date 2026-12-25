@@ -64,7 +64,7 @@ fn page_counts_that_overflow_when_added_are_read() {
 
 #[test]
 fn a_count_that_claims_too_few_pages_does_not_cap_the_hint() {
-    // The second level claims no pages and holds three, so the claim can only be a lower bound.
+    // The second level claims no pages and holds three, so the hint must not cap iteration.
     let pdf = build(&[
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -80,4 +80,23 @@ fn a_count_that_claims_too_few_pages_does_not_cap_the_hint() {
 
     assert_eq!(pages, [(4, 0), (5, 0), (6, 0)]);
     assert!(upper.expect("the walk is bounded") >= pages.len());
+}
+
+#[test]
+fn size_hint_lower_bound_is_never_inflated_by_untrusted_claims() {
+    // An empty `/Pages` claiming 100 pages and a non-page dictionary yield zero items.
+    let pdf = build(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 101 >>",
+        "<< /Type /Pages /Parent 2 0 R /Kids [] /Count 100 >>",
+        "<< /Type /Font >>",
+    ]);
+    let document = Document::load_mem(&pdf).unwrap();
+
+    let (lower, upper) = document.page_iter().size_hint();
+    let pages: Vec<_> = document.page_iter().collect();
+
+    assert!(pages.is_empty());
+    assert_eq!(lower, 0);
+    assert!(upper.is_some());
 }

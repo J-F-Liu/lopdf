@@ -134,7 +134,7 @@ pub enum Error {
     InvalidEncodingDifferenceGlyph { name: String },
 }
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum DecompressError {
     #[error("decoding ASCII85 failed: {0}")]
     Ascii85(&'static str),

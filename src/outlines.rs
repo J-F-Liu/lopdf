@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use indexmap::IndexMap;
 
 use super::{Destination, Dictionary, Document, Error, Object, ObjectId, Result};
@@ -72,12 +74,16 @@ impl Document {
             Ok(n) => n,
             Err(_) => self.get_object(node.as_reference()?)?.as_dict()?,
         };
+
+        let mut visited = HashSet::<*const Dictionary>::new();
+        visited.insert(node);
         loop {
             if let Ok(Some(outline)) = self.get_outline(node, named_destinations)
                 && let Some(ref mut outlines) = outlines
             {
                 outlines.push(outline);
             }
+
             // A /First that doesn't lead to a dictionary is skipped like a /Next is.
             if let Ok(first) = self.get_dict_in_dict(node, b"First") {
                 let sub_outlines = Vec::new();
@@ -94,10 +100,14 @@ impl Document {
                     outlines.push(Outline::SubOutlines(sub_outlines));
                 }
             }
+
             node = match self.get_dict_in_dict(node, b"Next") {
                 Ok(n) => n,
                 Err(_) => break,
             };
+            if !visited.insert(node) {
+                return Err(Error::ReferenceLimit);
+            }
         }
         Ok(outlines)
     }
@@ -170,7 +180,7 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Document, Object};
+    use crate::{Document, Error, Object};
 
     #[test]
     fn delete_outlines_with_missing_items() {
@@ -215,5 +225,48 @@ mod tests {
             assert!(!doc.objects.contains_key(&id));
         }
         assert!(!doc.catalog().unwrap().has(b"Outlines"));
+    }
+
+    #[test]
+    fn test_reference_cycle_outlines() {
+        let build_pdf_with_reference_cycle_outlines = |objects: &[(u32, &[u8])]| -> Vec<u8> {
+            let mut out = b"%PDF-1.5\n".to_vec();
+            let mut offsets = Vec::new();
+            for &(id, body) in objects {
+                offsets.push((id, out.len()));
+                out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let xref_start = out.len();
+            let max_id = objects.iter().map(|(id, _)| *id).max().unwrap_or(0);
+            out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", max_id + 1).as_bytes());
+            for id in 1..=max_id {
+                if let Some((_, off)) = offsets.iter().find(|(oid, _)| *oid == id) {
+                    out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+                } else {
+                    out.extend_from_slice(b"0000000000 65535 f \n");
+                }
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n",
+                    max_id + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        let pdf = build_pdf_with_reference_cycle_outlines(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>"),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (3, b"<< /Type /Page /Parent 2 0 R >>"),
+            (4, b"<< /First 5 0 R >>"),
+            (5, b"<< /Title (Loop) /Next 5 0 R >>"),
+        ]);
+
+        let doc = Document::load_mem(&pdf).unwrap();
+        assert!(matches!(doc.get_toc().err(), Some(Error::ReferenceLimit)));
     }
 }

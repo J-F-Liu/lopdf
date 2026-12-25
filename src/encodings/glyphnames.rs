@@ -26,7 +26,8 @@ impl Glyph {
         if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        u16::from_str_radix(digits, 16).ok().map(Self)
+        let value = u16::from_str_radix(digits, 16).ok()?;
+        char::from_u32(value.into()).map(|_| Self(value))
     }
 }
 
@@ -3861,5 +3862,9 @@ mod tests {
         assert_eq!(Glyph::from_name(b"uni20AC"), Some(Glyph(0x20ac)));
         assert_eq!(Glyph::from_name(b"uni+0AC"), None);
         assert_eq!(Glyph::from_name(b"uni20"), None);
+        assert_eq!(Glyph::from_name(b"uniD800"), None);
+        assert_eq!(Glyph::from_name(b"uniDFFF"), None);
+        assert_eq!(Glyph::from_name(b"uniD7FF"), Some(Glyph(0xD7FF)));
+        assert_eq!(Glyph::from_name(b"uniE000"), Some(Glyph(0xE000)));
     }
 }

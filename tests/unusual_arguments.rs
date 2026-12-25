@@ -89,3 +89,28 @@ fn rc4_filter_rejects_keys_it_cannot_use() {
     let encrypted = Rc4CryptFilter.encrypt(b"key", b"text").unwrap();
     assert_eq!(Rc4CryptFilter.decrypt(b"key", &encrypted).unwrap(), b"text");
 }
+
+#[test]
+fn try_renumber_past_overflow_errors_without_mutating_the_document() {
+    let mut doc = Document::default();
+    doc.add_object(Object::Integer(1));
+    doc.add_object(Object::Integer(2));
+    let before_objects = doc.objects.clone();
+    let before_max_id = doc.max_id;
+
+    assert!(matches!(
+        doc.try_renumber_objects_with(u32::MAX),
+        Err(lopdf::Error::ObjectIdOverflow)
+    ));
+    assert_eq!(doc.objects, before_objects);
+    assert_eq!(doc.max_id, before_max_id);
+
+    doc.try_renumber_objects_with(10).unwrap();
+    assert_eq!(doc.objects.keys().copied().collect::<Vec<_>>(), [(10, 0), (11, 0)]);
+}
+
+#[cfg(feature = "font_embedding")]
+#[test]
+fn font_data_try_new_rejects_invalid_bytes_without_panicking() {
+    assert!(lopdf::FontData::try_new(b"not a truetype font", "bad".to_string()).is_err());
+}

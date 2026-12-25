@@ -57,8 +57,14 @@ fn inline_image(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
 fn data_up_to_ei(input: ParserInput, dict: Dictionary) -> NomResult<(Vec<Object>, String)> {
     let (end, rest) = search_end_of_inline_image(input)
         .ok_or_else(|| nom::Err::Failure(nom::error::Error::from_error_kind(input, ErrorKind::Fail)))?;
-    let stream = Stream::new(dict, input[..end].to_vec());
+    let stream = image_stream(dict, input[..end].to_vec());
     Ok((rest, (vec![Object::Stream(stream)], String::from("BI"))))
+}
+
+/// Drop the abbreviated source length; `Stream::new` sets the actual `/Length`.
+fn image_stream(mut dict: Dictionary, content: Vec<u8>) -> Stream {
+    dict.remove(b"L");
+    Stream::new(dict, content)
 }
 
 // EI surrounded by whitespace
@@ -120,7 +126,7 @@ fn data_stream(input: ParserInput, dict: Dictionary) -> Result<(ParserInput, Str
     let (input, content) = take(length)
         .parse(input)
         .map_err(|_: nom::Err<()>| crate::error::ParseError::EndOfInput)?;
-    Ok((input, Stream::new(dict, content.to_vec())))
+    Ok((input, image_stream(dict, content.to_vec())))
 }
 
 /// The single white-space character between `ID` and the image data (ISO 32000-2, 8.9.7),

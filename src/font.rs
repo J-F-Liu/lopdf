@@ -1,3 +1,5 @@
+use crate::encodings;
+
 /// This struct represents the data of a font.
 /// It contains information about the font's bounding box, ascent, descent, cap height, italic angle, and stemV.
 /// Reference: https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/pdfreference1.5_v6.pdf
@@ -49,6 +51,9 @@ pub struct FontData {
     /// gram itself. (See implementation note 53 in Appendix H.) For more informa-
     /// tion on glyph widths and other glyph metrics, see Section 5.1.3, “Glyph
     /// Positioning and Metrics.”
+    ///
+    /// `Document::add_font` reads the widths from the font if `first_char`, `last_char` and
+    /// `widths` are all `None`.
     pub widths: Option<Vec<i64>>,
     /// Size of the font data in bytes.
     /// This is used to set the `Length1` key in the font stream dictionary.
@@ -81,16 +86,24 @@ pub struct FontData {
 impl FontData {
     /// Create a new `FontData` instance by parsing the provided TTF file.
     /// The TTF file is expected to be in bytes.
+    /// For untrusted or possibly invalid font bytes, prefer [`Self::try_new`].
     ///
     /// # Panics
     ///
     /// Panics if `font_file` is not a font that can be parsed.
     pub fn new(font_file: &[u8], font_name: String) -> Self {
+        Self::try_new(font_file, font_name).expect("Failed to parse font file")
+    }
+
+    /// Parse `font_file` into `FontData`, returning an error instead of panicking when the
+    /// font cannot be parsed.
+    pub fn try_new(font_file: &[u8], font_name: String) -> crate::Result<Self> {
         use skrifa::MetadataProvider;
         use skrifa::instance::{LocationRef, Size};
 
         // Parse the TTF file using the skrifa crate
-        let font = skrifa::FontRef::new(font_file).expect("Failed to parse font file");
+        let font = skrifa::FontRef::new(font_file)
+            .map_err(|err| crate::Error::InvalidStream(format!("failed to parse font file: {err}")))?;
 
         // Extract font metadata: skrifa also exposes ascent, descent, cap height, italic angle, stemV.
         let metrics = font.metrics(Size::unscaled(), LocationRef::default());
@@ -106,7 +119,7 @@ impl FontData {
         let bbox_width = font_bbox.x_max - font_bbox.x_min;
         let stem_v = (bbox_width as f64 * 0.13).round() as i64;
 
-        Self {
+        Ok(Self {
             font_name,
             flags,
             font_bbox: (
@@ -125,7 +138,7 @@ impl FontData {
             last_char: None,
             widths: None,
             font: font_file.to_vec(),
-        }
+        })
     }
 
     pub fn set_flags(&mut self, flags: i64) -> &mut Self {
@@ -185,5 +198,41 @@ impl FontData {
 
     pub fn bytes(&self) -> Vec<u8> {
         self.font.clone()
+    }
+
+    /// The widths of character codes 32 to 255 read from the font program, along with the first
+    /// of those codes. `None` if `encoding` isn't a predefined simple encoding.
+    pub(crate) fn widths_from_font(&self) -> Option<(i64, Vec<i64>)> {
+        use skrifa::instance::{LocationRef, Size};
+        use skrifa::{GlyphId, MetadataProvider};
+
+        const FIRST_CHAR: usize = 32;
+
+        let encoding = match self.encoding.as_str() {
+            "WinAnsiEncoding" => &encodings::WIN_ANSI_ENCODING,
+            "MacRomanEncoding" => &encodings::MAC_ROMAN_ENCODING,
+            "StandardEncoding" => &encodings::STANDARD_ENCODING,
+            _ => return None,
+        };
+        let font = skrifa::FontRef::new(&self.font).ok()?;
+        let charmap = font.charmap();
+        let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        let units_per_em = f64::from(font.metrics(Size::unscaled(), LocationRef::default()).units_per_em);
+        if units_per_em == 0.0 {
+            return None;
+        }
+
+        let widths = encoding[FIRST_CHAR..]
+            .iter()
+            .map(|glyph| {
+                // Codes without a glyph are drawn as .notdef.
+                let glyph_id = glyph
+                    .and_then(|glyph| charmap.map(u32::from(glyph.utf16_code_unit())))
+                    .unwrap_or(GlyphId::NOTDEF);
+                let advance = metrics.advance_width(glyph_id).unwrap_or_default();
+                (f64::from(advance) * 1000.0 / units_per_em).round() as i64
+            })
+            .collect();
+        Some((FIRST_CHAR as i64, widths))
     }
 }
