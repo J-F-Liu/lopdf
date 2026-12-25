@@ -243,7 +243,7 @@ fn test_load_with_password_non_ascii_password() {
     }
 }
 
-#[cfg(not(feature = "async"))]
+#[cfg(all(not(feature = "async"), feature = "saslprep"))]
 #[test]
 fn test_load_with_password_saslprep_password() {
     use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
@@ -274,6 +274,46 @@ fn test_load_with_password_saslprep_password() {
         assert!(!loaded.is_encrypted(), "{password:?} should open the document");
         assert!(extract_text(&loaded).contains("SASLprep Password!"));
     }
+}
+
+#[cfg(all(not(feature = "async"), not(feature = "saslprep")))]
+#[test]
+fn test_load_with_password_without_saslprep_uses_the_password_as_given() {
+    use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // Without the saslprep feature R6 passwords are not normalized: the "ﬁ" ligature stays one, so
+    // only the password as it was set opens the document, and a caller that wants SASLprep applies
+    // it before.
+    let mut doc = document_with_pages(&["Password As Given!"]);
+    let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+    let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V5 {
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+        file_encryption_key: &[7u8; 32],
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner-\u{FB01}le",
+        user_password: "user-\u{FB01}le",
+        permissions: lopdf::Permissions::all(),
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+
+    let mut buffer = Vec::new();
+    doc.save_to(&mut buffer).unwrap();
+
+    for password in ["user-\u{FB01}le", "owner-\u{FB01}le"] {
+        let loaded = Document::load_mem_with_options(&buffer, LoadOptions::with_password(password)).unwrap();
+        assert!(!loaded.is_encrypted(), "{password:?} should open the document");
+        assert!(extract_text(&loaded).contains("Password As Given!"));
+    }
+    let result = Document::load_mem_with_options(&buffer, LoadOptions::with_password("user-file"));
+    assert!(
+        matches!(result, Err(lopdf::Error::InvalidPassword)),
+        "\"user-file\" should be rejected, got {result:?}"
+    );
 }
 
 #[cfg(not(feature = "async"))]

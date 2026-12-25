@@ -59,6 +59,7 @@ pub enum DecryptionError {
     #[error("the encryption revision is not implemented in lopdf")]
     UnsupportedRevision,
 
+    #[cfg(feature = "saslprep")]
     #[error(transparent)]
     StringPrep(#[from] stringprep::Error),
     #[error("invalid padding encountered when decrypting, key might be incorrect")]
