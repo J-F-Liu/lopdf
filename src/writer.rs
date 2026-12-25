@@ -337,10 +337,9 @@ impl IncrementalDocument {
     }
 
     /// Reject the two cases we still cannot handle: a document that arrived
-    /// still-encrypted (no password was supplied), and the inconsistent case
-    /// of `encryption_state` set but `encrypt_object_id` missing (which should
-    /// not occur in practice — `decrypt_raw` records the id — but we guard
-    /// against it defensively).
+    /// still-encrypted (no password was supplied), and one whose `/Encrypt`
+    /// dictionary was written directly in the trailer, so that there is no
+    /// object for the appended trailer to point back at.
     fn check_incremental_save_supported(&self) -> Result<()> {
         let prev = self.get_prev_documents();
         if prev.is_encrypted() {
@@ -357,7 +356,7 @@ impl IncrementalDocument {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "cannot incrementally save this decrypted document: \
-                 the /Encrypt object id was not recorded during decryption",
+                 its /Encrypt dictionary is not an indirect object",
             ));
         }
         Ok(())

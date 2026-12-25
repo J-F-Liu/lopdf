@@ -617,3 +617,66 @@ fn test_decrypt_skips_outdated_copies_in_object_streams() {
     assert_eq!(expected.get_object((5, 0)).unwrap().as_str().unwrap(), b"new");
     assert!(expected.get_object((6, 0)).is_err());
 }
+
+/// An encrypted document whose `/Encrypt` entry is the dictionary itself, not a reference to it.
+/// This is how MuPDF writes encrypted files.
+#[cfg(not(feature = "async"))]
+fn document_with_direct_encrypt_dictionary(user_password: &str) -> Document {
+    let mut doc = document_with_pages(&["Direct dictionary"]);
+    let info_id = doc.add_object(dictionary! { "Title" => Object::string_literal("A title") });
+    doc.trailer.set("Info", info_id);
+    encrypt(&mut doc, "owner", user_password);
+
+    let encrypt_id = doc.trailer.get(b"Encrypt").and_then(Object::as_reference).unwrap();
+    let dictionary = doc.objects.remove(&encrypt_id).unwrap();
+    doc.trailer.set("Encrypt", dictionary);
+    doc
+}
+
+#[cfg(not(feature = "async"))]
+#[test]
+fn load_document_with_direct_encrypt_dictionary() {
+    let mut buffer = Vec::new();
+    document_with_direct_encrypt_dictionary("")
+        .save_to(&mut buffer)
+        .unwrap();
+
+    let doc = Document::load_mem(&buffer).unwrap();
+    assert!(!doc.is_encrypted());
+    assert!(doc.was_encrypted());
+    assert!(extract_text(&doc).contains("Direct dictionary"));
+
+    let metadata = Document::load_metadata_mem(&buffer).unwrap();
+    assert_eq!(metadata.title.as_deref(), Some("A title"));
+}
+
+#[cfg(not(feature = "async"))]
+#[test]
+fn decrypt_document_with_direct_encrypt_dictionary() {
+    let mut buffer = Vec::new();
+    document_with_direct_encrypt_dictionary("secret")
+        .save_to(&mut buffer)
+        .unwrap();
+
+    let doc = Document::load_mem_with_options(&buffer, LoadOptions::with_password("secret")).unwrap();
+    assert!(extract_text(&doc).contains("Direct dictionary"));
+
+    let mut doc = Document::load_mem(&buffer).unwrap();
+    assert!(doc.is_encrypted());
+    assert!(doc.decrypt("wrong").is_err());
+    doc.decrypt("secret").unwrap();
+    assert!(!doc.is_encrypted());
+    assert!(extract_text(&doc).contains("Direct dictionary"));
+}
+
+#[cfg(not(feature = "async"))]
+#[test]
+fn save_modern_keeps_document_with_direct_encrypt_dictionary_readable() {
+    let mut buffer = Vec::new();
+    document_with_direct_encrypt_dictionary("secret")
+        .save_modern(&mut buffer)
+        .unwrap();
+
+    let doc = Document::load_mem_with_options(&buffer, LoadOptions::with_password("secret")).unwrap();
+    assert!(extract_text(&doc).contains("Direct dictionary"));
+}
