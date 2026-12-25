@@ -120,10 +120,12 @@ impl Document {
             .and_then(|v| v.as_reference().ok())
         {
             let outlines = self.get_dictionary(outlines_id)?;
+            let mut ids = Vec::new();
             if let Ok(Object::Reference(first)) = outlines.get(b"First") {
-                self.walk_outlines_del(*first, 0)?;
+                self.collect_outlines(*first, 0, &mut HashSet::new(), &mut ids)?;
             }
-            self.delete_object(outlines_id);
+            ids.push(outlines_id);
+            self.delete_objects_in_turn(&ids);
         }
 
         Ok(())
@@ -153,7 +155,10 @@ impl Document {
         Ok(Some(outline))
     }
 
-    fn walk_outlines_del(&mut self, outline: ObjectId, depth: usize) -> Result<()> {
+    /// Add the outline item, its descendants and the items after it to `ids`, children first.
+    fn collect_outlines(
+        &self, outline: ObjectId, depth: usize, visited: &mut HashSet<ObjectId>, ids: &mut Vec<ObjectId>,
+    ) -> Result<()> {
         if depth >= crate::reader::MAX_NESTING_DEPTH {
             return Err(Error::RecursionLimit);
         }
@@ -161,17 +166,19 @@ impl Document {
 
         while let Some(id) = cur.take() {
             // A /First or /Next that doesn't lead to a dictionary ends the list, like in get_outlines.
+            // So does one that leads to an item found before.
             let Ok(outline) = self.get_dictionary(id) else {
                 break;
             };
-            let first = outline.get(b"First").ok().and_then(|v| v.as_reference().ok());
-            let next = outline.get(b"Next").ok().and_then(|v| v.as_reference().ok());
-
-            if let Some(first) = first {
-                self.walk_outlines_del(first, depth + 1)?;
+            if !visited.insert(id) {
+                break;
             }
-            cur = next;
-            self.delete_object(id);
+
+            if let Ok(first) = outline.get(b"First").and_then(Object::as_reference) {
+                self.collect_outlines(first, depth + 1, visited, ids)?;
+            }
+            cur = outline.get(b"Next").and_then(Object::as_reference).ok();
+            ids.push(id);
         }
 
         Ok(())
@@ -268,5 +275,27 @@ mod tests {
 
         let doc = Document::load_mem(&pdf).unwrap();
         assert!(matches!(doc.get_toc().err(), Some(Error::ReferenceLimit)));
+    }
+
+    #[test]
+    fn delete_outlines_with_cycles() {
+        let mut doc = Document::with_version("1.7");
+        let outlines_id = doc.new_object_id();
+        let first = doc.new_object_id();
+        let child = doc.new_object_id();
+        let second = doc.new_object_id();
+        for (id, first_id, next) in [(first, child, second), (child, first, child), (second, second, first)] {
+            let item = dictionary! { "Parent" => outlines_id, "First" => first_id, "Next" => next };
+            doc.objects.insert(id, Object::Dictionary(item));
+        }
+        let outlines = dictionary! { "Type" => "Outlines", "First" => first, "Last" => second };
+        doc.objects.insert(outlines_id, Object::Dictionary(outlines));
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Outlines" => outlines_id });
+        doc.trailer.set("Root", catalog_id);
+
+        doc.delete_outlines().unwrap();
+
+        assert_eq!(doc.objects.keys().copied().collect::<Vec<_>>(), [catalog_id]);
+        assert!(!doc.catalog().unwrap().has(b"Outlines"));
     }
 }

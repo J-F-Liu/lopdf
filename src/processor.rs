@@ -94,7 +94,7 @@ impl Document {
     /// removes the first reference to its object, so the first references to an object are
     /// removed as many times as `ids` names it; in a dictionary, the entries that reference the
     /// objects are removed in the order and with the swaps that the calls would make.
-    fn delete_objects_in_turn(&mut self, ids: &[ObjectId]) -> Vec<Option<Object>> {
+    pub(crate) fn delete_objects_in_turn(&mut self, ids: &[ObjectId]) -> Vec<Option<Object>> {
         // For each object: the position of its first deletion, and how many times `ids` names it.
         let mut targets: HashMap<ObjectId, (usize, usize)> = HashMap::with_capacity(ids.len());
         for (turn, id) in ids.iter().enumerate() {
