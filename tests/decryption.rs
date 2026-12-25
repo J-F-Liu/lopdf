@@ -657,3 +657,234 @@ fn test_decrypt_skips_outdated_copies_in_object_streams() {
     assert_eq!(expected.get_object((5, 0)).unwrap().as_str().unwrap(), b"new");
     assert!(expected.get_object((6, 0)).is_err());
 }
+
+#[test]
+fn test_load_encrypted_streams_containing_endobj_on_disk() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter, Rc4CryptFilter};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // 1. V4 with EncryptMetadata = false and a /Crypt Identity embedded stream:
+    //    both streams hold literal "endobj" bytes on disk.
+    let mut doc = document_with_pages(&["Hello"]);
+    let metadata_bytes = b"<x:xmpmeta>stream mentioning endobj before real end</x:xmpmeta>".to_vec();
+    let metadata_id = doc.add_object(Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        metadata_bytes.clone(),
+    ));
+    let embedded_pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /A 1 >>\nendobj\n%%EOF\n".to_vec();
+    let embedded_id = doc.add_object(Stream::new(
+        dictionary! { "Type" => "EmbeddedFile", "Filter" => "Crypt" },
+        embedded_pdf_bytes.clone(),
+    ));
+    let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V4 {
+        document: &doc,
+        encrypt_metadata: false,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>)]),
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner",
+        user_password: "user",
+        permissions: lopdf::Permissions::all(),
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    assert!(
+        bytes
+            .windows(metadata_bytes.len())
+            .any(|w| w == metadata_bytes.as_slice()),
+        "metadata stream should contain literal endobj bytes on disk"
+    );
+
+    for strict in [false, true] {
+        let loaded = Document::load_mem_with_options(
+            &bytes,
+            lopdf::LoadOptions {
+                password: Some("user".to_string()),
+                strict,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("V4 load failed (strict={strict}): {e}"));
+        assert_eq!(
+            loaded.get_object(metadata_id).unwrap().as_stream().unwrap().content,
+            metadata_bytes
+        );
+        assert_eq!(
+            loaded.get_object(embedded_id).unwrap().as_stream().unwrap().content,
+            embedded_pdf_bytes
+        );
+        assert!(extract_text(&loaded).contains("Hello"));
+    }
+
+    // 2. RC4-encrypted stream whose ciphertext itself contains the bytes "endobj" on disk.
+    let mut doc = document_with_pages(&["Ciphertext"]);
+    let stream_id = doc.new_object_id();
+    let rc4_state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 {
+        document: &doc,
+        owner_password: "owner",
+        user_password: "user",
+        key_length: 128,
+        permissions: lopdf::Permissions::all(),
+    })
+    .unwrap();
+    let on_disk_ciphertext = b"before endobj after";
+    let key = Rc4CryptFilter
+        .compute_key(rc4_state.file_encryption_key(), stream_id)
+        .unwrap();
+    // RC4 is symmetric, so encrypting this plaintext puts `on_disk_ciphertext` verbatim in the file.
+    let plaintext = Rc4CryptFilter.decrypt(&key, on_disk_ciphertext).unwrap();
+    doc.objects.insert(
+        stream_id,
+        Object::Stream(Stream::new(dictionary! {}, plaintext.clone())),
+    );
+    doc.encrypt(&rc4_state).unwrap();
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    assert!(
+        bytes
+            .windows(on_disk_ciphertext.len())
+            .any(|w| w == on_disk_ciphertext.as_slice()),
+        "encrypted stream ciphertext should contain literal endobj bytes on disk"
+    );
+
+    for strict in [false, true] {
+        let loaded = Document::load_mem_with_options(
+            &bytes,
+            lopdf::LoadOptions {
+                password: Some("user".to_string()),
+                strict,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("RC4 load failed (strict={strict}): {e}"));
+        assert_eq!(
+            loaded.get_object(stream_id).unwrap().as_stream().unwrap().content,
+            plaintext
+        );
+    }
+}
+
+#[test]
+fn test_load_encrypted_literal_string_containing_endobj_on_disk() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // A signature dictionary's /Contents string is unencrypted (ISO 32000-1 §7.6.2);
+    // written as a literal string, its bytes may contain "endobj".
+    let mut doc = document_with_pages(&["Signed"]);
+    let sig_contents = b"sig-payload-endobj-tail".to_vec();
+    let sig_id = doc.add_object(dictionary! {
+        "Type" => "Sig",
+        "ByteRange" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+        "Contents" => Object::string_literal(sig_contents.clone()),
+        "Reason" => Object::string_literal("Approved"),
+    });
+    let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V4 {
+        document: &doc,
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>)]),
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner",
+        user_password: "user",
+        permissions: lopdf::Permissions::all(),
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    assert!(
+        bytes.windows(sig_contents.len()).any(|w| w == sig_contents.as_slice()),
+        "signature /Contents should contain literal endobj bytes on disk"
+    );
+
+    for strict in [false, true] {
+        let loaded = Document::load_mem_with_options(
+            &bytes,
+            lopdf::LoadOptions {
+                password: Some("user".to_string()),
+                strict,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("signature load failed (strict={strict}): {e}"));
+        let sig = loaded.get_dictionary(sig_id).unwrap();
+        assert_eq!(sig.get(b"Contents").unwrap().as_str().unwrap(), sig_contents.as_slice());
+        assert_eq!(sig.get(b"Reason").unwrap().as_str().unwrap(), b"Approved");
+    }
+}
+
+#[test]
+fn test_load_encrypted_stream_with_indirect_real_length() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // Build an AES-128 encrypted PDF where the page content stream's /Length is an indirect
+    // integral real (e.g. "64."), which parser::stream defers via start_position.
+    let mut doc = document_with_pages(&["Deferred length"]);
+    let content_id = doc.get_page_contents(*doc.get_pages().get(&1).unwrap())[0];
+    let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V4 {
+        document: &doc,
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>)]),
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner",
+        user_password: "user",
+        permissions: lopdf::Permissions::all(),
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+
+    let encrypted_len = doc.get_object(content_id).unwrap().as_stream().unwrap().content.len();
+    let length_id = doc.add_object(Object::Real(encrypted_len as f64));
+    doc.get_object_mut(content_id)
+        .unwrap()
+        .as_stream_mut()
+        .unwrap()
+        .dict
+        .set("Length", Object::Reference(length_id));
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let loaded = Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password("user")).unwrap();
+    assert!(extract_text(&loaded).contains("Deferred length"));
+}
+
+#[test]
+fn test_load_encrypted_object_omitting_endobj() {
+    let mut doc = document_with_pages(&["No endobj"]);
+    doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+    let note_id = doc.add_object(dictionary! {
+        "Note" => Object::string_literal("still readable"),
+    });
+    encrypt(&mut doc, "owner", "user");
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    // Remove the `endobj` from the last object before `xref` (keeping offsets intact by replacing
+    // `endobj` with spaces so the xref offset does not shift).
+    let xref_pos = bytes.windows(6).rposition(|w| w == b"\nxref\n").unwrap();
+    let last_endobj = bytes[..xref_pos].windows(6).rposition(|w| w == b"endobj").unwrap();
+    bytes[last_endobj..last_endobj + 6].copy_from_slice(b"      ");
+
+    let loaded = Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password("user")).unwrap();
+    assert!(extract_text(&loaded).contains("No endobj"));
+    assert_eq!(
+        loaded
+            .get_dictionary(note_id)
+            .unwrap()
+            .get(b"Note")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        b"still readable"
+    );
+}

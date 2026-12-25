@@ -7,7 +7,6 @@ use std::convert::TryInto;
 use std::fs::File;
 #[cfg(not(feature = "async"))]
 use std::io::Read;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -367,10 +366,6 @@ pub struct Reader<'a> {
     /// object-boundary lookups can binary-search the successor offset instead
     /// of scanning all xref entries on each call.
     normal_offsets: Vec<usize>,
-    /// Byte range of each encrypted object in `buffer`, from its header to the end of its
-    /// `endobj`. Recorded before decryption is set up, as ranges rather than copies, so a
-    /// crafted table cannot make loading hold many copies of the same bytes.
-    raw_ranges: BTreeMap<ObjectId, Range<usize>>,
     /// Objects whose free entry in the final cross-reference table comes from a section whose
     /// `/XRefStm` could not be read. Such an entry may be a placeholder for an object in an object
     /// stream, so it does not keep that object out of its object stream.
@@ -729,7 +724,6 @@ impl<'a> Reader<'a> {
             object_counter: options.max_objects.map(|limit| Arc::new(ObjectCounter::new(limit))),
             force_reconstruct: options.force_reconstruct,
             normal_offsets: Vec::new(),
-            raw_ranges: BTreeMap::new(),
             free_without_xref_stream: BTreeSet::new(),
             object_streams: Mutex::default(),
             #[cfg(all(test, feature = "rayon"))]
@@ -1180,92 +1174,106 @@ impl<'a> Reader<'a> {
     }
 
     fn load_encrypted_document(&mut self, filter_func: Option<FilterFunc>) -> Result<()> {
-        // First, extract all raw object bytes without parsing
-        let entries: Vec<_> = self
-            .document
-            .reference_table
-            .entries
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
-
-        let mut object_streams = Vec::new();
-        // Find every `endobj` once, so locating the end of each object is a binary search instead
-        // of a scan that can run to the end of the file for every entry.
-        let endobjs = find_all(self.buffer, b"endobj");
-
-        for (obj_num, entry) in entries {
-            match entry {
-                XrefEntry::Normal { offset, generation } => match self.raw_object_range(offset as usize, &endobjs) {
-                    Ok((obj_id, range)) => {
-                        if self.strict && obj_id != (obj_num, generation) {
-                            return Err(Error::ObjectIdMismatch);
-                        }
-                        self.raw_ranges.insert(obj_id, range);
-                    }
-                    Err(error) if self.strict => return Err(error),
-                    Err(_) => {}
-                },
-                XrefEntry::Compressed { container, index } => {
-                    // Store compressed object info for later processing
-                    object_streams.push((obj_num, container, index));
-                }
-                XrefEntry::Free | XrefEntry::UnusableFree => {
-                    // Skip free entries
-                }
-            }
-        }
-
         self.parse_encryption_dictionary()?;
+
+        let encrypt_ref = self
+            .document
+            .trailer
+            .get(b"Encrypt")
+            .ok()
+            .and_then(|o| o.as_reference().ok());
+        let encrypt_obj = encrypt_ref.and_then(|id| self.document.objects.get(&id).cloned());
 
         if self.authenticate_and_setup_encryption(false)?.is_none() {
             // Keep the objects, still encrypted, for `Document::decrypt`.
             self.load_objects_raw(filter_func)?;
-            // The filter must not remove the dictionary that `decrypt` reads.
-            return self.parse_encryption_dictionary();
+            // The filter must not remove or alter the dictionary that `decrypt` reads.
+            if let (Some(id), Some(obj)) = (encrypt_ref, encrypt_obj) {
+                self.document.objects.insert(id, obj);
+            }
+            return Ok(());
         }
 
-        if let Some(ref state) = self.encryption_state {
-            let encrypt_ref = self
+        if let Some(state) = self.encryption_state.clone() {
+            let entries: Vec<_> = self
                 .document
-                .trailer
-                .get(b"Encrypt")
-                .ok()
-                .and_then(|o| o.as_reference().ok());
+                .reference_table
+                .entries
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
 
-            let raw_ranges = std::mem::take(&mut self.raw_ranges);
-            for (obj_id, range) in raw_ranges {
-                if let Some(enc_ref) = encrypt_ref
-                    && obj_id == enc_ref
+            let mut object_streams = Vec::new();
+            let mut seen_offsets = HashSet::new();
+
+            for (obj_num, entry) in entries {
+                if let Some(counter) = self.object_counter()
+                    && counter.exceeded()
                 {
-                    continue;
+                    return Err(counter.limit_error());
                 }
 
-                let (id, mut obj) = match self.parse_raw_object(&self.buffer[range]) {
-                    Ok(parsed) => parsed,
-                    Err(error) if is_load_limit_error(&error) || self.strict => return Err(error),
-                    Err(_) => continue,
-                };
-                if self.strict && id != obj_id {
-                    return Err(Error::ObjectIdMismatch);
-                }
+                match entry {
+                    XrefEntry::Normal { offset, generation } => {
+                        if encrypt_ref == Some((obj_num, generation)) {
+                            continue;
+                        }
+                        if !self.strict && !seen_offsets.insert(offset) {
+                            continue;
+                        }
 
-                // Keep the partial object in lenient mode, but fail in strict mode.
-                if let Err(error) = encryption::decrypt_object(state, obj_id, &mut obj) {
-                    if self.strict {
-                        return Err(Error::Decryption(error));
+                        let expected_id = self.strict.then_some((obj_num, generation));
+                        let (id, mut obj) = match self.read_object(offset as usize, expected_id, &mut HashSet::new()) {
+                            Ok(parsed) => parsed,
+                            Err(error)
+                                if is_load_limit_error(&error)
+                                    || matches!(error, Error::ObjectIdMismatch)
+                                    || self.strict =>
+                            {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                error!("Object load error at offset {offset}: {error:?}");
+                                continue;
+                            }
+                        };
+                        if encrypt_ref == Some(id) {
+                            continue;
+                        }
+
+                        if let Object::Stream(stream) = &mut obj
+                            && stream.start_position.is_some()
+                            && let Err(error) = self.resolve_deferred_stream(id, stream)
+                            && is_load_limit_error(&error)
+                        {
+                            return Err(error);
+                        }
+
+                        // Keep the partial object in lenient mode, but fail in strict mode.
+                        if let Err(error) = encryption::decrypt_object(&state, id, &mut obj) {
+                            if self.strict {
+                                return Err(Error::Decryption(error));
+                            }
+                            log::warn!("object {id:?} could not be fully decrypted: {error}");
+                        }
+
+                        // Apply the load filter to the decrypted object, as `load_objects_raw` does.
+                        if let Some(filter_func) = filter_func
+                            && filter_func(id, &mut obj).is_none()
+                        {
+                            continue;
+                        }
+
+                        self.document.objects.insert(id, obj);
                     }
-                    log::warn!("object {obj_id:?} could not be fully decrypted: {error}");
+                    XrefEntry::Compressed { container, index } => {
+                        // Store compressed object info for later processing
+                        object_streams.push((obj_num, container, index));
+                    }
+                    XrefEntry::Free | XrefEntry::UnusableFree => {
+                        // Skip free entries
+                    }
                 }
-
-                // Apply the load filter to the decrypted object, as `load_objects_raw` does.
-                if let Some(filter_func) = filter_func
-                    && filter_func(id, &mut obj).is_none()
-                {
-                    continue;
-                }
-
-                self.document.objects.insert(id, obj);
             }
 
             let mut streams_to_process: std::collections::HashMap<u32, Vec<(u32, u16)>> =
@@ -1315,7 +1323,7 @@ impl<'a> Reader<'a> {
                 }
             }
 
-            let mut stored_state = state.clone();
+            let mut stored_state = state;
             // Record the /Encrypt id so a later incremental save can restore it in the trailer.
             stored_state.encrypt_object_id = encrypt_ref;
             self.document.encryption_state = Some(stored_state);
@@ -1327,11 +1335,6 @@ impl<'a> Reader<'a> {
         }
 
         Ok(())
-    }
-
-    fn parse_raw_object(&self, raw_bytes: &[u8]) -> Result<(ObjectId, Object)> {
-        // Parse the raw bytes as an indirect object
-        parser::indirect_object(raw_bytes, 0, None, self, &mut HashSet::new(), None)
     }
 
     /// Install a fully merged cross-reference table and derive its sorted
@@ -1536,6 +1539,31 @@ impl<'a> Reader<'a> {
             .document
             .get_object_mut(object_id)
             .and_then(Object::as_stream_mut)?;
+        Self::fill_stream_content(self.buffer, stream, length)
+    }
+
+    fn resolve_deferred_stream(&self, object_id: ObjectId, stream: &mut Stream) -> Result<()> {
+        let length_value = stream.dict.get(b"Length")?;
+        let mut owned;
+        let mut current = length_value;
+        let mut visited = HashSet::from([object_id]);
+        while let Ok(length_id) = current.as_reference() {
+            if visited.len() > MAX_RESOLUTION_DEPTH {
+                return Err(Error::ReferenceLimit);
+            }
+            if visited.contains(&length_id) {
+                return Err(Error::ReferenceCycle(length_id));
+            }
+            let mut seen = visited.clone();
+            visited.insert(length_id);
+            owned = self.get_object(length_id, &mut seen)?;
+            current = &owned;
+        }
+        let length = Self::parse_stream_length(current)?;
+        Self::fill_stream_content(self.buffer, stream, length)
+    }
+
+    fn fill_stream_content(buffer: &[u8], stream: &mut Stream, length: i64) -> Result<()> {
         let start = stream
             .start_position
             .ok_or(Error::InvalidStream("missing start position".to_string()))?;
@@ -1545,14 +1573,30 @@ impl<'a> Reader<'a> {
         }
 
         let length = usize::try_from(length).map_err(|e| Error::NumericCast(e.to_string()))?;
-        let end = start + length;
+        let end = start
+            .checked_add(length)
+            .ok_or(Error::InvalidStream("stream extends after document end.".to_string()))?;
 
-        if end > self.buffer.len() {
+        if end > buffer.len() {
             return Err(Error::InvalidStream("stream extends after document end.".to_string()));
         }
 
-        stream.set_content(self.buffer[start..end].to_vec());
+        stream.set_content(buffer[start..end].to_vec());
         Ok(())
+    }
+
+    fn parse_stream_length(obj: &Object) -> Result<i64> {
+        match obj.as_i64() {
+            Ok(length) => Ok(length),
+            // s7.3.8.2 requires an integer /Length, but some producers write a real ("42.");
+            // accept one whose value is integral and in range.
+            Err(err) => match obj.as_f64() {
+                Ok(value) if value.fract() == 0.0 && value >= -(2f64.powi(63)) && value < 2f64.powi(63) => {
+                    Ok(value as i64)
+                }
+                _ => Err(err),
+            },
+        }
     }
 
     fn get_stream_length(&self, object_id: ObjectId) -> Result<i64> {
@@ -1562,17 +1606,7 @@ impl<'a> Reader<'a> {
             .dict
             .get(b"Length")
             .and_then(|value| self.document.dereference(value))
-            .and_then(|(_id, obj)| match obj.as_i64() {
-                Ok(length) => Ok(length),
-                // s7.3.8.2 requires an integer /Length, but some producers write a real ("42.");
-                // accept one whose value is integral and in range.
-                Err(err) => match obj.as_f64() {
-                    Ok(value) if value.fract() == 0.0 && value >= -(2f64.powi(63)) && value < 2f64.powi(63) => {
-                        Ok(value as i64)
-                    }
-                    _ => Err(err),
-                },
-            })
+            .and_then(|(_id, obj)| Self::parse_stream_length(obj))
             .inspect_err(|_err| {
                 error!(
                     "stream dictionary of '{} {} R' is missing the Length entry",
@@ -1703,15 +1737,10 @@ impl<'a> Reader<'a> {
 
     fn parse_encryption_dictionary(&mut self) -> Result<()> {
         if let Ok(encrypt_ref) = self.document.trailer.get(b"Encrypt").and_then(|o| o.as_reference()) {
-            if self.raw_ranges.is_empty() {
-                let offset = self.get_offset(encrypt_ref)?;
-                let (_, encrypt_obj) = self.read_object(offset as usize, Some(encrypt_ref), &mut HashSet::new())?;
-                self.document.objects.insert(encrypt_ref, encrypt_obj);
-            } else if let Some(range) = self.raw_ranges.get(&encrypt_ref)
-                && let Ok((_, obj)) = self.parse_raw_object(&self.buffer[range.clone()])
-            {
-                self.document.objects.insert(encrypt_ref, obj);
-            }
+            let offset = self.get_offset(encrypt_ref)?;
+            let expected_id = self.strict.then_some(encrypt_ref);
+            let (_, encrypt_obj) = self.read_object(offset as usize, expected_id, &mut HashSet::new())?;
+            self.document.objects.insert(encrypt_ref, encrypt_obj);
         }
         Ok(())
     }
@@ -1755,46 +1784,6 @@ impl<'a> Reader<'a> {
         self.parse_encryption_dictionary()?;
         self.authenticate_and_setup_encryption(true)?;
         Ok(())
-    }
-
-    /// Locate the object whose header is at `offset`: its id and the byte range from the header
-    /// to the end of the first `endobj` after it. `endobjs` holds the sorted start of every
-    /// `endobj` in `buffer`.
-    fn raw_object_range(&self, offset: usize, endobjs: &[usize]) -> Result<(ObjectId, Range<usize>)> {
-        if offset > self.buffer.len() {
-            return Err(Error::InvalidOffset(offset));
-        }
-
-        // Find object header (e.g., "19 0 obj")
-        let slice = &self.buffer[offset..];
-
-        let pos = skip_whitespace(slice, 0);
-
-        // Get object number
-        let (obj_num, pos) = scan_number::<u32>(slice, pos)?;
-        let pos = skip_whitespace(slice, pos);
-
-        // Get generation number
-        let (obj_gen, pos) = scan_number::<u16>(slice, pos)?;
-
-        // Skip to "obj"
-        let pos = skip_whitespace(slice, pos);
-        if pos + 3 > slice.len() || &slice[pos..pos + 3] != b"obj" {
-            return Err(Error::Parse(ParseError::InvalidXref));
-        }
-        // Find the first "endobj" after the header.
-        let body_start = offset + pos + 3;
-        let next = endobjs.partition_point(|&start| start < body_start);
-
-        // A truncated file may lack the keyword. Returning the rest of the buffer
-        // would claim the object runs to the end of the file, so reject it and let
-        // the caller decide how much of the damage to tolerate.
-        let Some(&end) = endobjs.get(next) else {
-            return Err(Error::Parse(ParseError::InvalidXref));
-        };
-
-        // The object's bytes, including header and trailer.
-        Ok(((obj_num, obj_gen), offset..end + b"endobj".len()))
     }
 
     fn read_object(
@@ -2491,31 +2480,6 @@ fn skip_whitespace(input: &[u8], mut pos: usize) -> usize {
         pos += 1;
     }
     pos
-}
-
-/// Read the run of ASCII digits at `pos` as `N`, together with the index just
-/// past it. An empty or unparsable run is a malformed file, not a short read.
-fn scan_number<N: std::str::FromStr>(input: &[u8], mut pos: usize) -> Result<(N, usize)> {
-    let start = pos;
-    while pos < input.len() && input[pos].is_ascii_digit() {
-        pos += 1;
-    }
-
-    let value = std::str::from_utf8(&input[start..pos])
-        .ok()
-        .and_then(|digits| digits.parse().ok())
-        .ok_or(Error::Parse(ParseError::InvalidXref))?;
-
-    Ok((value, pos))
-}
-
-/// Start of every occurrence of `pattern` in `input`, in increasing order.
-fn find_all(input: &[u8], pattern: &[u8]) -> Vec<usize> {
-    input
-        .windows(pattern.len())
-        .enumerate()
-        .filter_map(|(pos, window)| (window == pattern).then_some(pos))
-        .collect()
 }
 
 /// The first index at or after `start` where `pattern` begins, or `None`.
@@ -3405,26 +3369,6 @@ fn sequential_and_parallel_loads_treat_a_malformed_object_alike() {
         assert_eq!(sequential.objects.len(), intact.objects.len() - 1);
         assert_same_document(&sequential, &parallel);
     }
-}
-
-#[cfg(all(test, not(feature = "async")))]
-#[test]
-fn raw_object_range_ends_at_the_first_endobj_after_the_header() {
-    let buffer = b"%PDF-1.7\n1 0 obj\n<< /A 1 >>\nendobj\n2 0 obj\n(text)\nendobj\n3 0 obj\n(no end)\n";
-    let reader = Reader::with_options(buffer, LoadOptions::default());
-    let endobjs = find_all(buffer, b"endobj");
-    let range = |header: &[u8]| {
-        let offset = find_from(buffer, 0, header).unwrap();
-        reader.raw_object_range(offset, &endobjs)
-    };
-
-    let (id, first) = range(b"1 0 obj").unwrap();
-    assert_eq!(id, (1, 0));
-    assert_eq!(&buffer[first], b"1 0 obj\n<< /A 1 >>\nendobj");
-    let (id, second) = range(b"2 0 obj").unwrap();
-    assert_eq!(id, (2, 0));
-    assert_eq!(&buffer[second], b"2 0 obj\n(text)\nendobj");
-    assert!(range(b"3 0 obj").is_err());
 }
 
 /// A catalog, an empty page tree, and an object stream that nothing refers to.
