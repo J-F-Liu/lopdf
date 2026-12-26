@@ -1,3 +1,4 @@
+use lopdf::xref::XrefType;
 use lopdf::{Document, Object, Stream, dictionary};
 
 #[cfg(not(feature = "async"))]
@@ -656,4 +657,41 @@ fn test_decrypt_skips_outdated_copies_in_object_streams() {
     let expected = Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password("user")).unwrap();
     assert_eq!(expected.get_object((5, 0)).unwrap().as_str().unwrap(), b"new");
     assert!(expected.get_object((6, 0)).is_err());
+}
+
+/// Without the key, the objects in the object streams cannot be taken out, so the streams stay. So
+/// do the entries that tell where their objects are, and that object 6 was deleted.
+#[test]
+fn test_save_keeps_the_object_streams_of_a_locked_document() {
+    let bytes = locked_bytes_with_an_updated_object_stream();
+
+    // A hybrid-reference file has a table, which cannot list objects in object streams.
+    for xref_type in [XrefType::CrossReferenceStream, XrefType::CrossReferenceTable] {
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        doc.reference_table.cross_reference_type = xref_type;
+        assert!(doc.prune_objects().is_empty());
+        let mut saved = Vec::new();
+        doc.save_to(&mut saved).unwrap();
+
+        let loaded = Document::load_mem_with_options(&saved, lopdf::LoadOptions::with_password("user")).unwrap();
+        let mut decrypted = Document::load_mem(&saved).unwrap();
+        decrypted.decrypt("user").unwrap();
+        for doc in [loaded, decrypted] {
+            assert_eq!(doc.get_object((5, 0)).unwrap().as_str().unwrap(), b"new");
+            assert!(doc.get_object((6, 0)).is_err(), "a deleted object came back");
+            assert!(doc.catalog().is_ok());
+        }
+    }
+}
+
+#[test]
+fn test_decompress_leaves_an_encrypted_document_alone() {
+    let mut doc = document_with_pages(&[&"locked ".repeat(20)]);
+    doc.compress();
+    encrypt(&mut doc, "owner", "user");
+    let encrypted = doc.objects.clone();
+
+    doc.decompress();
+
+    assert_eq!(doc.objects, encrypted);
 }
