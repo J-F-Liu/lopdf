@@ -365,3 +365,65 @@ fn deleting_many_pages_takes_linear_time() {
     assert_eq!(doc.get_pages().len(), n as usize / 2);
     assert_eq!(doc.objects.len(), n as usize / 2 + 2);
 }
+
+/// Three pages in a node below the root of the page tree, whose dictionaries `edit` can change.
+fn nested_page_tree(edit: impl Fn(&mut Document, ObjectId, ObjectId)) -> (Document, ObjectId, ObjectId) {
+    let mut doc = Document::with_version("1.7");
+    let root = doc.new_object_id();
+    let node = doc.new_object_id();
+    let kids: Vec<Object> = (0..3)
+        .map(|_| {
+            doc.add_object(dictionary! { "Type" => "Page", "Parent" => node })
+                .into()
+        })
+        .collect();
+    doc.set_object(
+        node,
+        dictionary! { "Type" => "Pages", "Parent" => root, "Kids" => kids, "Count" => 3 },
+    );
+    doc.set_object(
+        root,
+        dictionary! { "Type" => "Pages", "Kids" => vec![node.into()], "Count" => 3 },
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
+    doc.trailer.set("Root", catalog);
+    edit(&mut doc, root, node);
+    (doc, root, node)
+}
+
+fn page_count(doc: &Document, id: ObjectId) -> i64 {
+    let count = doc.get_dictionary(id).and_then(|node| node.get_deref(b"Count", doc));
+    count.and_then(Object::as_i64).unwrap()
+}
+
+#[test]
+fn delete_pages_ends_with_a_cycle_of_parents() {
+    // The root's parent is the node below it, or the root itself.
+    for root_is_own_parent in [false, true] {
+        let (mut doc, root, node) = nested_page_tree(|doc, root, node| {
+            let parent = if root_is_own_parent { root } else { node };
+            doc.get_dictionary_mut(root).unwrap().set("Parent", parent);
+        });
+
+        doc.delete_pages(&[1, 3]);
+
+        assert_eq!(doc.get_pages().len(), 1);
+        assert_eq!((page_count(&doc, root), page_count(&doc, node)), (1, 1));
+    }
+}
+
+#[test]
+fn delete_pages_updates_a_referenced_count() {
+    // Both nodes have the same number of pages, so they can share the object.
+    let (mut doc, root, node) = nested_page_tree(|doc, root, node| {
+        let count = doc.add_object(3);
+        for id in [root, node] {
+            doc.get_dictionary_mut(id).unwrap().set("Count", count);
+        }
+    });
+
+    doc.delete_pages(&[2]);
+
+    assert_eq!(doc.get_pages().len(), 2);
+    assert_eq!((page_count(&doc, root), page_count(&doc, node)), (2, 2));
+}
