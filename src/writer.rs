@@ -6,7 +6,7 @@ use std::vec;
 use super::Object::*;
 use super::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use crate::encryption;
-use crate::{IncrementalDocument, xref::*};
+use crate::{IncrementalDocument, Reader, xref::*};
 
 impl Document {
     /// Save PDF document to specified file path.
@@ -375,16 +375,26 @@ impl IncrementalDocument {
             bytes_written: 0,
         };
 
-        // Write previous document versions.
+        // Write previous document versions. Offsets count from the header, as the reader takes them.
         let prev_document_bytes = self.get_prev_documents_bytes();
         target.inner.write_all(prev_document_bytes)?;
-        target.bytes_written += prev_document_bytes.len();
+        target.bytes_written += prev_document_bytes.len() - Reader::header_offset(prev_document_bytes);
 
         // Write/Append new document version.
+        let prev = self.get_prev_documents();
         let mut xref = Xref::new(
             self.new_document.max_id.saturating_add(1),
-            self.get_prev_documents().reference_table.cross_reference_type,
+            prev.reference_table.cross_reference_type,
         );
+
+        // Without a cross-reference section that `/Prev` could name, as in a file whose table was
+        // rebuilt, this one lists the objects of the file too. Those that the rebuilt table does not
+        // list, because they are in object streams, are written again.
+        let mut unlisted = Vec::new();
+        if prev.xref_start == 0 {
+            xref.merge(prev.reference_table.clone());
+            unlisted.extend(prev.objects.iter().filter(|(id, _)| xref.get(id.0).is_none()));
+        }
 
         if let Some(last_byte) = prev_document_bytes.last()
             && *last_byte != b'\n'
@@ -399,7 +409,7 @@ impl IncrementalDocument {
 
         // Encrypt a clone of each object, leaving the in-memory ones as plaintext so repeated
         // saves do not double-encrypt.
-        for (&(id, generation), object) in &self.new_document.objects {
+        for (&(id, generation), object) in unlisted.into_iter().chain(&self.new_document.objects) {
             // `Self` is an `IncrementalDocument` here; the helper belongs to `Document`.
             if Document::is_regenerated_on_save(object) {
                 continue;
