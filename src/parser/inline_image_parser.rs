@@ -7,38 +7,64 @@ use super::{Dictionary, NomResult, Object, ParserInput, Stream, content_space, e
 use crate::{Error, Result};
 use nom::Parser;
 use nom::branch::alt;
-use nom::bytes::complete::{tag, take, take_while_m_n};
+use nom::bytes::complete::{tag, take_while_m_n};
 use nom::combinator::cut;
 use nom::combinator::{map, opt};
 use nom::error::{ErrorKind, ParseError};
 use nom::sequence::{pair, preceded};
+use std::cell::Cell;
 
-pub(crate) fn inline_image_parser(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
-    preceded(pair(tag(&b"BI"[..]), content_space), cut(inline_image)).parse(input)
+/// The end-of-data markers last searched for in one content stream, so that images without a
+/// marker of their own don't each search the rest of the stream.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EodSearches {
+    ascii_hex: EodSearch,
+    ascii85: EodSearch,
+}
+
+/// Positions are counted from the end of the stream.
+#[derive(Clone, Copy, Default)]
+struct EodSearch {
+    /// Where the marker's first byte was found, or 0 if it was not.
+    found: usize,
+    /// Where the search started.
+    start: usize,
+    /// Where the marker ends, if it is complete.
+    end: Option<usize>,
+}
+
+pub(crate) fn inline_image_parser<'a>(
+    input: ParserInput<'a>, searches: &Cell<EodSearches>,
+) -> NomResult<'a, (Vec<Object>, String)> {
+    preceded(
+        pair(tag(&b"BI"[..]), content_space),
+        cut(|input: ParserInput<'a>| inline_image(input, searches)),
+    )
+    .parse(input)
 }
 
 fn dict_get_with_abbr<'a>(dict: &'a Dictionary, key_abbr: &[u8], key: &[u8]) -> Option<&'a Object> {
     dict.get(key_abbr).or_else(|_| dict.get(key)).ok()
 }
 
-fn inline_image(input: ParserInput) -> NomResult<(Vec<Object>, String)> {
+fn inline_image<'a>(input: ParserInput<'a>, searches: &Cell<EodSearches>) -> NomResult<'a, (Vec<Object>, String)> {
     let (input, dict) = inner_dictionary(crate::reader::MAX_NESTING_DEPTH, None).parse(input)?;
     let (input, _) = pair(tag(&b"ID"[..]), inline_image_data_separator).parse(input)?;
-    match data_stream(input, dict.clone()) {
-        Ok((after_input, mut stream)) => {
+    match data_length(input, &dict, searches) {
+        Ok(length) => {
+            let after_input = &input[length..];
             if let Some(rest) = (content_space, tag(&b"EI"[..]), content_space)
                 .parse(after_input)
                 .ok()
                 .map(|(rest, _)| rest)
             {
+                let stream = image_stream(dict, input[..length].to_vec());
                 return Ok((rest, (vec![Object::Stream(stream)], String::from("BI"))));
             }
             // If EI does not follow the data, this searches the end of the inline image.
             if let Some((missing_rest, rest)) = search_end_of_inline_image(after_input) {
                 log::warn!("Inline image data longer than computed withelp of the dict, adding the missing rest.");
-                let mut content = std::mem::take(&mut stream.content);
-                content.extend_from_slice(&after_input[..missing_rest]);
-                stream.set_content(content);
+                let stream = image_stream(dict, input[..length + missing_rest].to_vec());
                 return Ok((rest, (vec![Object::Stream(stream)], String::from("BI"))));
             }
             log::warn!("Inline image data shorter than resolved by its dictionary");
@@ -76,9 +102,9 @@ fn search_end_of_inline_image(input: ParserInput) -> Option<(usize, ParserInput)
     Some((i, rest))
 }
 
-// Resolves the data stream between ID and EI.
-fn data_stream(input: ParserInput, dict: Dictionary) -> Result<(ParserInput, Stream)> {
-    let filter = match dict_get_with_abbr(&dict, b"F", b"Filter") {
+// Resolves the length of the data between ID and EI.
+fn data_length(input: ParserInput, dict: &Dictionary, searches: &Cell<EodSearches>) -> Result<usize> {
+    let filter = match dict_get_with_abbr(dict, b"F", b"Filter") {
         None => None,
         Some(Object::Name(filter)) => Some(filter.as_slice()),
         Some(Object::Array(filters)) => match filters.first() {
@@ -95,7 +121,7 @@ fn data_stream(input: ParserInput, dict: Dictionary) -> Result<(ParserInput, Str
         }
     };
 
-    let decode_parms = |index: usize| match dict_get_with_abbr(&dict, b"DP", b"DecodeParms") {
+    let decode_parms = |index: usize| match dict_get_with_abbr(dict, b"DP", b"DecodeParms") {
         Some(Object::Dictionary(parms)) if index == 0 => Some(parms),
         Some(Object::Array(parms)) => parms.get(index).and_then(|p| p.as_dict().ok()),
         _ => None,
@@ -103,10 +129,10 @@ fn data_stream(input: ParserInput, dict: Dictionary) -> Result<(ParserInput, Str
 
     let length = match filter {
         // No filter provided
-        None => unfiltered_length(&dict),
+        None => unfiltered_length(dict),
         Some(filter) => match filter {
-            b"ASCIIHexDecode" | b"AHx" => ascii_hex_length(input),
-            b"ASCII85Decode" | b"A85" => ascii85_length(input),
+            b"ASCIIHexDecode" | b"AHx" => ascii_hex_length(input, searches),
+            b"ASCII85Decode" | b"A85" => ascii85_length(input, searches),
             b"LZWDecode" | b"LZW" => lzw_length(input, decode_parms(0)),
             b"FlateDecode" | b"Fl" => flate_length(input),
             b"RunLengthDecode" | b"RL" => run_length_decode_length(input),
@@ -123,10 +149,10 @@ fn data_stream(input: ParserInput, dict: Dictionary) -> Result<(ParserInput, Str
         },
     }?;
 
-    let (input, content) = take(length)
-        .parse(input)
-        .map_err(|_: nom::Err<()>| crate::error::ParseError::EndOfInput)?;
-    Ok((input, image_stream(dict, content.to_vec())))
+    if length > input.len() {
+        return Err(crate::error::ParseError::EndOfInput.into());
+    }
+    Ok(length)
 }
 
 /// The single white-space character between `ID` and the image data (ISO 32000-2, 8.9.7),
@@ -216,22 +242,41 @@ fn unfiltered_length(dict: &Dictionary) -> Result<usize> {
 }
 
 // ASCII Hex Decode Filter ISO 32000-1 7.4.2 with EOD '>'
-fn ascii_hex_length(input: &[u8]) -> Result<usize> {
-    input
-        .iter()
-        .position(|&c| c == b'>')
-        .map(|i| i + 1)
+fn ascii_hex_length(input: &[u8], searches: &Cell<EodSearches>) -> Result<usize> {
+    let mut all = searches.get();
+    let length = marker_length(input, &mut all.ascii_hex, b'>', |_| Some(0));
+    searches.set(all);
+    length
         .ok_or_else(|| Error::InvalidInlineImage(String::from("ASCIIHex inline image data has no end-of-data marker")))
 }
 
 // ASCII85 Decode Filter ISO 32000-1, 7.4.3 with EOD '~>'. White-space characters are ignored.
-fn ascii85_length(input: &[u8]) -> Result<usize> {
-    let err = || Error::InvalidInlineImage(String::from("ASCII85 inline image data has no end-of-data marker"));
-    let tilde = input.iter().position(|&c| c == b'~').ok_or_else(err)?;
-    let tilde_rest = tilde + 1 + input[tilde + 1..].iter().take_while(|&&c| is_whitespace(c)).count();
-    (input.get(tilde_rest) == Some(&b'>'))
-        .then_some(tilde_rest + 1)
-        .ok_or_else(err)
+fn ascii85_length(input: &[u8], searches: &Cell<EodSearches>) -> Result<usize> {
+    let mut all = searches.get();
+    let length = marker_length(input, &mut all.ascii85, b'~', |rest| {
+        let space = rest.iter().take_while(|&&c| is_whitespace(c)).count();
+        (rest.get(space) == Some(&b'>')).then_some(space + 1)
+    });
+    searches.set(all);
+    length.ok_or_else(|| Error::InvalidInlineImage(String::from("ASCII85 inline image data has no end-of-data marker")))
+}
+
+/// Length of `input` up to the end of the marker that starts with its first `first` byte.
+/// `complete` returns how much of the marker follows that byte, or `None` if it is not one.
+fn marker_length(
+    input: &[u8], last: &mut EodSearch, first: u8, complete: impl Fn(&[u8]) -> Option<usize>,
+) -> Option<usize> {
+    // The last search also answers for every start between its own and the byte it found.
+    if !(last.found..=last.start).contains(&input.len()) {
+        let found = input.iter().position(|&c| c == first);
+        let end = found.and_then(|i| Some(input.len() - (i + 1 + complete(&input[i + 1..])?)));
+        *last = EodSearch {
+            found: found.map_or(0, |i| input.len() - i),
+            start: input.len(),
+            end,
+        };
+    }
+    last.end.map(|end| input.len() - end)
 }
 
 /// LZW Decode Filter ISO 32000-1 7.4.4 with EOD 257.
@@ -491,7 +536,9 @@ EI
 ID
 00000z0z00zzz00z0zzz0zzzEI aazazaazzzaazazzzazzz
 EI";
-        let out = super::inline_image_parser(test_span(input)).unwrap().1;
+        let out = super::inline_image_parser(test_span(input), &Default::default())
+            .unwrap()
+            .1;
         assert_eq!(&out.1, "BI");
         assert_eq!(
             &out.0[0].as_stream().unwrap().content,
@@ -552,7 +599,9 @@ EI";
     fn inline_image_data_after_crlf() {
         // A CR LF after ID is one end-of-line, so the data starts after the LF.
         let input = b"BI /CS /DeviceGray /W 2 /H 1 /BPC 8 ID\r\n\n\x80\nEI";
-        let out = super::inline_image_parser(test_span(input)).unwrap().1;
+        let out = super::inline_image_parser(test_span(input), &Default::default())
+            .unwrap()
+            .1;
         assert_eq!(&out.0[0].as_stream().unwrap().content, b"\n\x80");
     }
 
@@ -578,15 +627,22 @@ EI";
     #[test]
     fn ascii_hex_and_ascii85_length() {
         assert_eq!(
-            ascii_hex_length(&[104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 62]).unwrap(),
+            ascii_hex_length(
+                &[104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 62],
+                &Default::default()
+            )
+            .unwrap(),
             12
         );
-        assert!(ascii_hex_length(b"01234").is_err());
-        assert_eq!(ascii85_length(b"Ci=9'Aftf/+CQC&Df9G7@rc\"\"AH~>").unwrap(), 29);
-        assert_eq!(ascii85_length(b"abc~ \n>").unwrap(), 7);
+        assert!(ascii_hex_length(b"01234", &Default::default()).is_err());
+        assert_eq!(
+            ascii85_length(b"Ci=9'Aftf/+CQC&Df9G7@rc\"\"AH~>", &Default::default()).unwrap(),
+            29
+        );
+        assert_eq!(ascii85_length(b"abc~ \n>", &Default::default()).unwrap(), 7);
         // No non whitespace between ~ and > allowed.
-        assert!(ascii85_length(b"z!!~x >").is_err());
-        assert!(ascii85_length(b"z!!~     x >").is_err());
+        assert!(ascii85_length(b"z!!~x >", &Default::default()).is_err());
+        assert!(ascii85_length(b"z!!~     x >", &Default::default()).is_err());
     }
 
     #[test]
@@ -666,6 +722,43 @@ EI";
                 data,
                 "{dict}"
             );
+        }
+    }
+
+    #[test]
+    fn inline_images_without_end_of_data_marker_decode_in_linear_time() {
+        // Searching the rest of the stream for each image would take minutes here.
+        for filter in ["AHx", "A85"] {
+            for tail in ["", "0>", "0~>", "~"] {
+                let image = format!("BI /F /{filter} ID 0\nEI\n");
+                let mut input = image.repeat(100_000).into_bytes();
+                input.extend_from_slice(tail.as_bytes());
+                let start = std::time::Instant::now();
+                let decoded = content(test_span(&input));
+                assert!(
+                    start.elapsed().as_secs() < 30,
+                    "{filter} {tail:?}: {:?}",
+                    start.elapsed()
+                );
+                assert_eq!(decoded.unwrap().operations.len(), 100_000, "{filter} {tail:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn end_of_data_marker_is_searched_again_after_it_is_passed() {
+        // No marker of its own, a `~` that ends nothing, then two images that have one.
+        let input = b"BI /F /A85 ID ab EI BI /F /A85 ID c~d EI BI /F /A85 ID e EI f~> EI BI /F /A85 ID g EI h~ > EI";
+        let expected: [&[u8]; 4] = [b"ab", b"c~d", b"e EI f~>", b"g EI h~ >"];
+        let collected = crate::parser::ContentOperations::new(input)
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
+        for operations in [content_strict(test_span(input)).unwrap().operations, collected] {
+            let data: Vec<_> = operations
+                .iter()
+                .map(|operation| operation.operands[0].as_stream().unwrap().content.as_slice())
+                .collect();
+            assert_eq!(data, expected);
         }
     }
 }
