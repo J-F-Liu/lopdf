@@ -227,9 +227,18 @@ impl Document {
         &'a self, operations: &[Operation], scope: &'s TextScope<'a>, mut current_encoding: Option<&'s Encoding<'a>>,
         mut line: TextLine, state: &mut TextState<'a>,
     ) -> Result<()> {
-        // each text with different encoding is extracted as separate chunk
+        // the text after each `Tf` is extracted as a separate chunk
+        let mut saved_states = Vec::new();
         for operation in operations {
             match operation.operator.as_ref() {
+                // PDF 32000-1 §8.4.2 and §9.3.1: the font, its size and the leading are part of
+                // the graphics state that `q` saves and `Q` restores.
+                "q" => saved_states.push((current_encoding, line.font_size, line.leading)),
+                "Q" => {
+                    if let Some(saved_state) = saved_states.pop() {
+                        (current_encoding, line.font_size, line.leading) = saved_state;
+                    }
+                }
                 "BT" => {
                     line.matrix = IDENTITY;
                     line.start_line();
@@ -469,8 +478,11 @@ impl Document {
         let content_data = self.get_page_content(page_id);
         let mut content = Content::decode(&content_data)?;
         let mut current_encoding = None;
+        let mut saved_encodings = Vec::new();
         for operation in &mut content.operations {
             match operation.operator.as_ref() {
+                "q" => saved_encodings.push(current_encoding),
+                "Q" => current_encoding = saved_encodings.pop().unwrap_or(current_encoding),
                 "Tf" => {
                     let current_font = operation
                         .operands
@@ -512,10 +524,13 @@ impl Document {
         let content_data = self.get_page_content(page_id);
         let mut content = Content::decode(&content_data)?;
         let mut current_encoding = None;
+        let mut saved_encodings = Vec::new();
         let mut replacement_count = 0;
 
         for operation in &mut content.operations {
             match operation.operator.as_ref() {
+                "q" => saved_encodings.push(current_encoding),
+                "Q" => current_encoding = saved_encodings.pop().unwrap_or(current_encoding),
                 "Tf" => {
                     let current_font = operation
                         .operands
@@ -1682,6 +1697,117 @@ mod tests {
             op("ET", vec![]),
         ]);
         assert_eq!(text, "Rotated:\nup\ndown\nback\n");
+    }
+
+    /// A one-page document with a second font `F2`, which shows the codes of `abc` as "xyz".
+    fn doc_with_two_fonts(operations: Vec<crate::content::Operation>) -> crate::Document {
+        use crate::Object;
+
+        let mut doc = crate::creator::tests::create_document_with_operations(operations);
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+            "Encoding" => dictionary! {
+                "Differences" => vec![97.into(), "x".into(), "y".into(), "z".into()],
+            },
+        });
+        let page_id = doc.page_iter().next().unwrap();
+        let resources = doc.get_or_create_resources(page_id).unwrap().as_dict_mut().unwrap();
+        let fonts = resources.get_mut(b"Font").and_then(Object::as_dict_mut).unwrap();
+        fonts.set("F2", font_id);
+        doc
+    }
+
+    /// `Q` restores the font that was set before the matching `q` (ISO 32000-1, 8.4.2 and
+    /// 9.3.1), at every nesting level. A `Q` without a `q` changes nothing.
+    #[test]
+    fn extract_text_restores_the_font_at_the_end_of_a_saved_state() {
+        let text = doc_with_two_fonts(vec![
+            op("Q", vec![]),
+            op("Tf", vec!["F1".into(), 12.into()]),
+            op("q", vec![]),
+            op("Tf", vec!["F2".into(), 12.into()]),
+            op("q", vec![]),
+            op("Tf", vec!["F1".into(), 12.into()]),
+            op("BT", vec![]),
+            show("abc"),
+            op("ET", vec![]),
+            op("Q", vec![]),
+            op("BT", vec![]),
+            show("abc"),
+            op("ET", vec![]),
+            op("Q", vec![]),
+            op("BT", vec![]),
+            show("abc"),
+            op("ET", vec![]),
+            op("Q", vec![]),
+            op("BT", vec![]),
+            show("cab"),
+            op("ET", vec![]),
+        ])
+        .extract_text(&[1])
+        .unwrap();
+        assert_eq!(text, "abc\nxyz\nabc\ncab\n");
+    }
+
+    /// The font size and the leading are restored with the font, so the lines after a heading
+    /// in a saved state are still told apart by their own size and leading.
+    #[test]
+    fn extract_text_restores_the_font_size_and_leading_at_the_end_of_a_saved_state() {
+        let text = extract_text_of_operations(vec![
+            op("Tf", vec!["F1".into(), 12.into()]),
+            op("TL", vec![14.into()]),
+            op("q", vec![]),
+            op("Tf", vec!["F1".into(), 48.into()]),
+            op("TL", vec![58.into()]),
+            op("BT", vec![]),
+            op("Td", vec![50.into(), 760.into()]),
+            show("Heading"),
+            op("ET", vec![]),
+            op("Q", vec![]),
+            op("BT", vec![]),
+            op("Td", vec![50.into(), 700.into()]),
+            show("one"),
+            op("Td", vec![0.into(), (-14).into()]),
+            show("two"),
+            op("T*", vec![]),
+            show("three"),
+            op(
+                "Tm",
+                vec![1.into(), 0.into(), 0.into(), 1.into(), 90.into(), 672.into()],
+            ),
+            show(" four"),
+            op("ET", vec![]),
+        ]);
+        assert_eq!(text, "Heading\none\ntwo\nthree four\n");
+    }
+
+    /// Both replace methods read and write the text after a `Q` with the restored font, and
+    /// keep the font at a `Q` without a `q`.
+    #[test]
+    fn replace_text_restores_the_font_at_the_end_of_a_saved_state() {
+        let operations = vec![
+            op("Tf", vec!["F1".into(), 12.into()]),
+            op("q", vec![]),
+            op("Tf", vec!["F2".into(), 12.into()]),
+            op("BT", vec![]),
+            show("abc"),
+            op("ET", vec![]),
+            op("Q", vec![]),
+            op("Q", vec![]),
+            op("BT", vec![]),
+            show("abc"),
+            op("ET", vec![]),
+        ];
+
+        let mut doc = doc_with_two_fonts(operations.clone());
+        doc.replace_text(1, "abc", "bca", None).unwrap();
+        assert_eq!(doc.extract_text(&[1]).unwrap(), "xyz\nbca\n");
+
+        let mut doc = doc_with_two_fonts(operations);
+        assert_eq!(doc.replace_partial_text(1, "bc", "cb", None).unwrap(), 1);
+        assert_eq!(doc.extract_text(&[1]).unwrap(), "xyz\nacb\n");
     }
 
     /// A TJ word gap written as a real number breaks words like an integer one does.
