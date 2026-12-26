@@ -1694,9 +1694,7 @@ impl<'a> Reader<'a> {
                 .get(b"Encrypt")
                 .ok()
                 .and_then(|o| o.as_reference().ok());
-            if let Some(enc_ref) = encrypt_ref
-                && id != enc_ref
-            {
+            if encrypt_ref != Some(id) {
                 encryption::decrypt_object(state, id, &mut obj).map_err(Error::Decryption)?;
             }
         }
