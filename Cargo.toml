@@ -40,7 +40,7 @@ rangemap = "1.7"
 rayon = { version = "1.12", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 sha2 = "0.11"
-stringprep = "0.1.5"
+stringprep = { version = "0.1.5", optional = true }
 thiserror = "2.0"
 time = { version = "0.3", features = [
     "formatting",
@@ -69,10 +69,13 @@ async = ["tokio/rt-multi-thread", "tokio/macros"]
 chrono = ["dep:chrono"]
 # The system-local conversions, and the iana-time-zone subtree they need.
 chrono-clock = ["chrono", "chrono/clock"]
-default = ["chrono-clock", "rayon"]
+default = ["chrono-clock", "rayon", "saslprep"]
 embed_image = ["image"]
 font_embedding = ["dep:skrifa"]
 jiff = ["dep:jiff"]
+# SASLprep for the passwords of AES-256 encryption (revisions 5 and 6), and the Unicode tables it
+# needs. Without it such passwords are used as given.
+saslprep = ["dep:stringprep"]
 wasm_js = ["getrandom/wasm_js"]
 serde = ["dep:serde"]
 time = ["dep:time"]

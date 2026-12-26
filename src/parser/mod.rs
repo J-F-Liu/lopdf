@@ -9,9 +9,8 @@ use std::str::{self, FromStr};
 
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take, take_while, take_while_m_n, take_while1};
-use nom::character::complete::multispace1;
+use nom::character::complete::space0;
 use nom::character::complete::{digit0, digit1, one_of};
-use nom::character::complete::{space0, space1};
 use nom::combinator::{map, map_opt, map_res, opt, verify};
 use nom::error::{ErrorKind, ParseError};
 use nom::multi::{fold_many0, fold_many1, many0, many0_count};
@@ -368,37 +367,6 @@ fn inner_dictionary(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> Nom
         )
         .parse(input)
     }
-}
-
-pub(crate) fn dict_dup(input: ParserInput) -> NomResult<Dictionary> {
-    delimited(
-        (
-            digit1,
-            space1,
-            tag(&b"dict"[..]),
-            space1,
-            tag(&b"dup"[..]),
-            space1,
-            tag(&b"begin"[..]),
-            multispace1,
-        ),
-        fold_many0(
-            terminated(
-                pair(
-                    terminated(name, space),
-                    _direct_object(crate::reader::MAX_NESTING_DEPTH, None),
-                ),
-                pair(tag(&b"def"[..]), multispace1),
-            ),
-            Dictionary::new,
-            |mut dict, (key, value)| {
-                dict.set(key, value);
-                dict
-            },
-        ),
-        tag(&b"end"[..]),
-    )
-    .parse(input)
 }
 
 /// Recover the sole EOL-framed `endstream` immediately followed by `endobj`.

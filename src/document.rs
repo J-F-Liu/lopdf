@@ -452,6 +452,9 @@ impl Document {
         // document as it was.
         let object_id = self.try_new_object_id()?;
 
+        // Their objects are in the document, so the object streams it was loaded from are out of date.
+        self.objects.retain(|_, object| !Self::is_object_stream(object));
+
         for (&id, obj) in self.objects.iter_mut() {
             encryption::encrypt_object(state, id, obj)?;
         }

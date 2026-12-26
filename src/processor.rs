@@ -31,7 +31,12 @@ impl Document {
     }
 
     /// Decompress PDF stream objects.
+    ///
+    /// An encrypted document stays as it is, because its streams have to be decrypted first.
     pub fn decompress(&mut self) {
+        if self.is_encrypted() {
+            return;
+        }
         for object in self.objects.values_mut() {
             if let Object::Stream(stream) = object {
                 let _ = stream.decompress();
@@ -65,7 +70,13 @@ impl Document {
     }
 
     /// Prune all unused objects.
+    ///
+    /// Nothing is pruned from a document whose object streams are still encrypted, because they
+    /// can hold the only references to an object.
     pub fn prune_objects(&mut self) -> Vec<ObjectId> {
+        if self.has_locked_object_streams() {
+            return Vec::new();
+        }
         let refs = self.traverse_objects_inner(|_| {});
         let ids: Vec<ObjectId> = self
             .objects
@@ -94,7 +105,7 @@ impl Document {
     /// removes the first reference to its object, so the first references to an object are
     /// removed as many times as `ids` names it; in a dictionary, the entries that reference the
     /// objects are removed in the order and with the swaps that the calls would make.
-    fn delete_objects_in_turn(&mut self, ids: &[ObjectId]) -> Vec<Option<Object>> {
+    pub(crate) fn delete_objects_in_turn(&mut self, ids: &[ObjectId]) -> Vec<Option<Object>> {
         // For each object: the position of its first deletion, and how many times `ids` names it.
         let mut targets: HashMap<ObjectId, (usize, usize)> = HashMap::with_capacity(ids.len());
         for (turn, id) in ids.iter().enumerate() {

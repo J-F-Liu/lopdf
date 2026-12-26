@@ -454,6 +454,60 @@ fn incremental_update_omits_prev_without_a_real_xref_location() {
     );
 }
 
+/// Without a cross-reference section that `/Prev` could name, the section of the update lists the
+/// objects of the file too. The rebuilt table of the first file does not list objects 60 and 61,
+/// which are in an object stream, because the trailer names no cross-reference stream.
+#[test]
+fn incremental_update_of_a_rebuilt_file_lists_every_object() {
+    let mut bodies = sample_bodies();
+    let members = "60 0 61 17 << /Lang (en) >>\n<< /Lang (de) >>";
+    let dictionary = format!("<< /Type /ObjStm /N 2 /First 11 /Length {} >>", members.len());
+    bodies.push((5, 0, format!("{dictionary}\nstream\n{members}\nendstream")));
+    let mut with_table = new_pdf();
+    let offsets = append_objects(&mut with_table, &bodies);
+    let broken_startxref = with_table.len() + 4096;
+    append_xref_trailer(
+        &mut with_table,
+        &offsets,
+        "<< /Size 62 /Root 1 0 R >>",
+        broken_startxref,
+    );
+    let mut with_streams = xref_stream_file(true);
+    break_startxref(&mut with_streams);
+
+    for (pdf, unlisted) in [(with_table, vec![(60, 0), (61, 0)]), (with_streams, vec![])] {
+        let rebuilt = Document::load_mem(&pdf).unwrap();
+        assert_eq!(rebuilt.xref_recovery, Some(XrefRecovery::Reconstructed));
+        let is_unlisted = |id: &(u32, u16)| rebuilt.reference_table.get(id.0).is_none();
+        assert_eq!(
+            rebuilt.objects.keys().copied().filter(is_unlisted).collect::<Vec<_>>(),
+            unlisted
+        );
+
+        let mut update = IncrementalDocument::create_from(pdf.clone(), rebuilt.clone());
+        for id in rebuilt.get_pages().into_values().chain(unlisted.last().copied()) {
+            update.opt_clone_object_to_new_document(id).unwrap();
+            let object = update.new_document.get_object_mut(id).unwrap();
+            object.as_dict_mut().unwrap().set("Changed", true);
+        }
+        let mut saved = Vec::new();
+        update.save_to(&mut saved).unwrap();
+        assert!(saved.starts_with(&pdf));
+
+        let strict = LoadOptions {
+            strict: true,
+            ..Default::default()
+        };
+        let document = Document::load_mem_with_options(&saved, strict).unwrap();
+        assert_eq!(document.get_pages(), rebuilt.get_pages());
+        for (&id, object) in &rebuilt.objects {
+            let object = update.new_document.get_object(id).unwrap_or(object);
+            assert_eq!(document.get_object(id).unwrap(), object);
+            assert!(document.reference_table.get(id.0).is_some(), "{id:?} is not listed");
+        }
+    }
+}
+
 /// `example.pdf` written with a cross-reference stream, so without a `trailer`
 /// keyword, and with its catalog and page tree in object streams if asked.
 fn xref_stream_file(use_object_streams: bool) -> Vec<u8> {

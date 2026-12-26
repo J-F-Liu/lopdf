@@ -440,9 +440,12 @@ impl PasswordAlgorithm {
     /// Sanitize the password (revision 6 and later).
     ///
     /// This implements the first step of Algorithm 2.A as described in ISO 32000-2:2020 (PDF 2.0).
+    /// Without the `saslprep` feature the password is used as given, so the caller prepares it.
     pub(crate) fn sanitize_password_r6(&self, password: &str) -> Result<Vec<u8>, DecryptionError> {
         // Normalize the password with SASLprep (RFC 4013) and return its UTF-8 bytes.
-        Ok(stringprep::saslprep(password)?.as_bytes().to_vec())
+        #[cfg(feature = "saslprep")]
+        let password = stringprep::saslprep(password)?;
+        Ok(password.as_bytes().to_vec())
     }
 
     /// Compute a file encryption key in order to encrypt/decrypt a document (revision 6 and

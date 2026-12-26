@@ -6,7 +6,7 @@ use std::vec;
 use super::Object::*;
 use super::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use crate::encryption;
-use crate::{IncrementalDocument, xref::*};
+use crate::{IncrementalDocument, Reader, xref::*};
 
 impl Document {
     /// Save PDF document to specified file path.
@@ -25,8 +25,8 @@ impl Document {
 
     /// Save PDF with custom options
     ///
-    /// Object streams are skipped for an encrypted document, which is written with every
-    /// object serialized individually instead. See [`Document::save_modern`].
+    /// No object streams are made for an encrypted document, whose objects are written
+    /// individually instead. See [`Document::save_modern`].
     ///
     /// # Errors
     ///
@@ -63,11 +63,12 @@ impl Document {
 
     /// Save PDF with modern features (object streams and cross-reference streams)
     ///
-    /// An encrypted document is written without object streams. The objects are already
+    /// An encrypted document is written without new object streams. The objects are already
     /// encrypted by the time they reach the writer and the file encryption key is gone,
     /// so an object stream built here could only be written in the clear, contradicting
-    /// the document's `/Encrypt` dictionary. The requested cross-reference type is still
-    /// used; cross-reference streams are never encrypted.
+    /// the document's `/Encrypt` dictionary. Those of a file that was loaded without its
+    /// password stay as they are. The requested cross-reference type is still used;
+    /// cross-reference streams are never encrypted.
     pub fn save_modern<W: Write>(&mut self, target: &mut W) -> Result<()> {
         let options = crate::SaveOptions {
             use_object_streams: true,
@@ -85,13 +86,26 @@ impl Document {
         matches!(object.type_name(), Ok(name) if name == b"ObjStm" || name == b"XRef" || name == b"Linearized")
     }
 
+    /// Whether the document is still encrypted and has object streams. Their objects are not in
+    /// `objects`, and without the key nobody can take them out.
+    pub(crate) fn has_locked_object_streams(&self) -> bool {
+        self.is_encrypted() && self.objects.values().any(Self::is_object_stream)
+    }
+
+    pub(crate) fn is_object_stream(object: &Object) -> bool {
+        matches!(object.type_name(), Ok(b"ObjStm"))
+    }
+
     fn save_internal<W: Write>(&mut self, target: &mut W, style: Style) -> Result<()> {
-        // A plain save uses the document's existing xref format, including the default stream.
-        if matches!(
-            self.reference_table.cross_reference_type,
+        // A plain save uses the document's existing xref format, including the default stream. Only
+        // a cross-reference stream can list the objects in the locked object streams, which stay.
+        let has_locked_streams = self.has_locked_object_streams();
+        let xref_type = if has_locked_streams {
             XrefType::CrossReferenceStream
-        ) && self.version.as_str() < "1.5"
-        {
+        } else {
+            self.reference_table.cross_reference_type
+        };
+        if matches!(xref_type, XrefType::CrossReferenceStream) && self.version.as_str() < "1.5" {
             self.version = "1.5".to_string();
         }
         let mut target = CountingWrite {
@@ -99,13 +113,19 @@ impl Document {
             bytes_written: 0,
         };
 
-        let mut xref = Xref::new(self.max_id.saturating_add(1), self.reference_table.cross_reference_type);
+        let mut xref = Xref::new(self.max_id.saturating_add(1), xref_type);
         self.write_header(&mut target, style)?;
 
         for (&(id, generation), object) in &self.objects {
-            if !Self::is_regenerated_on_save(object) {
+            if !Self::is_regenerated_on_save(object) || (has_locked_streams && Self::is_object_stream(object)) {
                 Writer::write_indirect_object(&mut target, id, generation, object, &mut xref, style)?;
             }
+        }
+        if has_locked_streams {
+            // Free entries too: a locked object stream can hold an object that an update deleted.
+            let mut entries = self.reference_table.clone();
+            entries.entries.retain(|_, entry| !entry.is_normal());
+            xref.merge(entries);
         }
 
         let xref_start = target.bytes_written;
@@ -374,16 +394,26 @@ impl IncrementalDocument {
             bytes_written: 0,
         };
 
-        // Write previous document versions.
+        // Write previous document versions. Offsets count from the header, as the reader takes them.
         let prev_document_bytes = self.get_prev_documents_bytes();
         target.inner.write_all(prev_document_bytes)?;
-        target.bytes_written += prev_document_bytes.len();
+        target.bytes_written += prev_document_bytes.len() - Reader::header_offset(prev_document_bytes);
 
         // Write/Append new document version.
+        let prev = self.get_prev_documents();
         let mut xref = Xref::new(
             self.new_document.max_id.saturating_add(1),
-            self.get_prev_documents().reference_table.cross_reference_type,
+            prev.reference_table.cross_reference_type,
         );
+
+        // Without a cross-reference section that `/Prev` could name, as in a file whose table was
+        // rebuilt, this one lists the objects of the file too. Those that the rebuilt table does not
+        // list, because they are in object streams, are written again.
+        let mut unlisted = Vec::new();
+        if prev.xref_start == 0 {
+            xref.merge(prev.reference_table.clone());
+            unlisted.extend(prev.objects.iter().filter(|(id, _)| xref.get(id.0).is_none()));
+        }
 
         if let Some(last_byte) = prev_document_bytes.last()
             && *last_byte != b'\n'
@@ -398,7 +428,7 @@ impl IncrementalDocument {
 
         // Encrypt a clone of each object, leaving the in-memory ones as plaintext so repeated
         // saves do not double-encrypt.
-        for (&(id, generation), object) in &self.new_document.objects {
+        for (&(id, generation), object) in unlisted.into_iter().chain(&self.new_document.objects) {
             // `Self` is an `IncrementalDocument` here; the helper belongs to `Document`.
             if Document::is_regenerated_on_save(object) {
                 continue;

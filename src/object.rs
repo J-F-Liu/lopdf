@@ -525,9 +525,10 @@ impl Dictionary {
             },
             Err(_) => None,
         };
-        let cmap = cmap.for_simple_font(|code| {
-            let text = fallback.as_ref()?.bytes_to_string(&[code]).ok()?;
-            Some(text.encode_utf16().collect())
+        let cmap = cmap.for_simple_font(|code| match &fallback {
+            Some(encoding) => Some(encoding.bytes_to_string(&[code]).ok()?.encode_utf16().collect()),
+            // Read the code as in a font that has neither entry.
+            None => encodings::STANDARD_ENCODING[code as usize].map(|glyph| vec![glyph.utf16_code_unit()]),
         });
         Ok(Encoding::UnicodeMapEncoding(cmap))
     }

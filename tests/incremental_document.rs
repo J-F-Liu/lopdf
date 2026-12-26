@@ -89,6 +89,30 @@ fn incremental_save_appends_no_second_file_header() {
     );
 }
 
+/// Offsets count from the header of the file, which other bytes can precede, such as the headers
+/// of an HTTP response.
+#[test]
+fn incremental_save_counts_offsets_from_the_header() {
+    let mut doc = Document::load_mem(include_bytes!("../assets/example.pdf")).unwrap();
+    let mut prev_bytes = b"Content-Type: application/pdf\r\n\r\n".to_vec();
+    doc.save_to(&mut prev_bytes).unwrap();
+
+    let loaded = Document::load_mem(&prev_bytes).unwrap();
+    assert_eq!(loaded.xref_recovery, None);
+    let mut incremental = IncrementalDocument::create_from(prev_bytes, loaded);
+    let new_id = incremental.new_document.add_object(Object::string_literal("added"));
+    let mut out = Vec::new();
+    incremental.save_to(&mut out).unwrap();
+
+    let strict = LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    let reloaded = Document::load_mem_with_options(&out, strict).unwrap();
+    assert_eq!(reloaded.get_pages().len(), 1);
+    assert_eq!(reloaded.get_object(new_id).unwrap(), &Object::string_literal("added"));
+}
+
 /// Build a minimal document that has everything `EncryptionVersion::V1`
 /// needs to derive an encryption key (a `Root` entry and a file `ID`).
 fn minimal_encryptable_document() -> Document {
