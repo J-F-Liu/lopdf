@@ -770,9 +770,10 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn decode_object_stream(&self, stream: &Stream) -> Result<ObjectStream> {
+    /// See [`ObjectStream::from_decoded`] for `may_split`.
+    fn decode_object_stream(&self, stream: &Stream, may_split: bool) -> Result<ObjectStream> {
         let contents = self.decode_with_budget(|limit, produced| stream.decode_filters_tracked(limit, produced))?;
-        ObjectStream::from_decoded(stream, &contents, self.object_counter())
+        ObjectStream::from_decoded(stream, &contents, self.object_counter(), may_split)
     }
 
     /// The counter of parsed objects, when [`LoadOptions::max_objects`] is set.
@@ -1281,7 +1282,7 @@ impl<'a> Reader<'a> {
                 if let Some(container_obj) = self.document.objects.get(&(container_id, 0))
                     && let Ok(stream) = container_obj.as_stream()
                 {
-                    match self.decode_object_stream(stream) {
+                    match self.decode_object_stream(stream, true) {
                         Ok(object_stream) => {
                             for (obj_num, _index) in objects_in_stream {
                                 let obj_id = (obj_num, 0);
@@ -1437,7 +1438,7 @@ impl<'a> Reader<'a> {
 
                 if let Ok(stream) = object.as_stream() {
                     if stream.dict.has_type(b"ObjStm") && !is_encrypted {
-                        let obj_stream = match self.decode_object_stream(stream) {
+                        let obj_stream = match self.decode_object_stream(stream, true) {
                             Ok(obj_stream) => obj_stream,
                             // Resource limits apply even when malformed objects may be skipped.
                             Err(
@@ -1638,7 +1639,9 @@ impl<'a> Reader<'a> {
                 .clone()
         });
         let cached = slot.get_or_init(|| {
-            self.decode_object_stream(stream)
+            // Other workers of a parallel load may be waiting for this slot, so decode on this
+            // thread alone.
+            self.decode_object_stream(stream, false)
                 .map(Arc::new)
                 .map_err(CachedObjectStreamError::from_error)
         });
@@ -3489,6 +3492,86 @@ fn open_reads_only_the_objects_asked_for() {
     );
     assert!(reader.document.objects.is_empty());
     assert!(reader.object_streams.lock().unwrap().is_empty());
+}
+
+/// A document of `count` streams whose `/Length` values are all in one object stream.
+#[cfg(all(test, not(feature = "async"), feature = "rayon"))]
+fn pdf_with_lengths_in_an_object_stream(count: u32) -> Vec<u8> {
+    let container = 3 + count;
+    let length_of = |stream: u32| container + 1 + stream;
+    let size = length_of(count);
+
+    let (mut index, mut members) = (String::new(), String::new());
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_string(),
+    ];
+    for stream in 0..count {
+        index.push_str(&format!("{} {} ", length_of(stream), members.len()));
+        members.push_str("4 ");
+        objects.push(format!(
+            "<< /Length {} 0 R >>\nstream\ntext\nendstream",
+            length_of(stream)
+        ));
+    }
+    objects.push(format!(
+        "<< /Type /ObjStm /N {count} /First {} /Length {} >>\nstream\n{index}{members}\nendstream",
+        index.len(),
+        index.len() + members.len()
+    ));
+
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    // Entries of 1, 4 and 2 bytes.
+    let mut entries = vec![0u8; 7];
+    for (number, object) in (1..).zip(objects) {
+        entries.push(1);
+        entries.extend((pdf.len() as u32).to_be_bytes());
+        entries.extend([0; 2]);
+        pdf.extend(format!("{number} 0 obj\n{object}\nendobj\n").bytes());
+    }
+    for stream in 0..count {
+        entries.push(2);
+        entries.extend(container.to_be_bytes());
+        entries.extend((stream as u16).to_be_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(
+        format!(
+            "{size} 0 obj\n<< /Type /XRef /W [1 4 2] /Size {size} /Root 1 0 R /Length {} >>\nstream\n",
+            entries.len()
+        )
+        .bytes(),
+    );
+    pdf.extend(entries);
+    pdf.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").bytes());
+    pdf
+}
+
+#[cfg(all(test, not(feature = "async"), feature = "rayon"))]
+#[test]
+fn parallel_load_does_not_wait_for_its_own_object_stream() {
+    let count = 100;
+    let pdf = pdf_with_lengths_in_an_object_stream(count);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // A deadlocked load never returns, so load on another thread and give up waiting for it.
+    std::thread::spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        for _ in 0..100 {
+            let document = pool.install(|| Document::load_mem(&pdf)).unwrap();
+            for stream in 3..3 + count {
+                let content = &document
+                    .get_object((stream, 0))
+                    .and_then(Object::as_stream)
+                    .unwrap()
+                    .content;
+                assert_eq!(content, b"text");
+            }
+        }
+        sender.send(()).unwrap();
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the document should load");
 }
 
 #[cfg(all(test, not(feature = "async")))]

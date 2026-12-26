@@ -67,13 +67,18 @@ impl ObjectStream {
             Some(max) => stream.get_plain_content_with_limit(max)?,
             None => stream.get_plain_content()?,
         };
-        Self::from_decoded(stream, &content, None)
+        Self::from_decoded(stream, &content, None, true)
     }
 
     /// Parse the decoded `content` of `stream`, counting each member, and each object
     /// inside one, against `budget`.
+    ///
+    /// `may_split` allows rayon's pool to share the work. Pass `false` when other jobs of the
+    /// pool can wait for the result: a worker that waits for its share runs other jobs in the
+    /// meantime, and one of those could then wait for this very worker.
+    #[cfg_attr(not(feature = "rayon"), allow(unused_variables))]
     pub(crate) fn from_decoded(
-        stream: &Stream, content: &[u8], budget: Option<&ObjectCounter>,
+        stream: &Stream, content: &[u8], budget: Option<&ObjectCounter>, may_split: bool,
     ) -> Result<ObjectStream> {
         if content.is_empty() {
             return Ok(ObjectStream {
@@ -137,7 +142,7 @@ impl ObjectStream {
             Some(((id, 0), object))
         };
         #[cfg(feature = "rayon")]
-        let objects = if len / 2 >= MIN_PARALLEL_OBJECTS || rayon::current_thread_index().is_some() {
+        let objects = if may_split && (len / 2 >= MIN_PARALLEL_OBJECTS || rayon::current_thread_index().is_some()) {
             numbers[..len].par_chunks(2).filter_map(chunks_filter_map).collect()
         } else {
             numbers[..len].chunks(2).filter_map(chunks_filter_map).collect()
