@@ -94,7 +94,11 @@ impl ToUnicodeCMap {
                             ),
                             1 => cmap.put(start, end, code_len, BfRangeTarget::HexString(dst_vec[0].clone())),
                             0 => return Err(UnicodeCMapError::InvalidCodeRange),
-                            _ => cmap.put(start, end, code_len, BfRangeTarget::ArrayOfHexStrings(dst_vec.clone())),
+                            len => {
+                                // Codes past the end of a short array are not mapped.
+                                let end = end.min(start.saturating_add(len as u32 - 1));
+                                cmap.put(start, end, code_len, BfRangeTarget::ArrayOfHexStrings(dst_vec.clone()));
+                            }
                         }
                     }
                 }
@@ -118,6 +122,7 @@ impl ToUnicodeCMap {
             let unicode = self
                 .get(code as SourceCode, 1)
                 .or_else(|| self.get(code as SourceCode, 2))
+                .filter(|unicode| !unicode.is_empty())
                 .or_else(|| fallback(code));
             if let Some(unicode) = unicode {
                 cmap.put_char(code as SourceCode, 1, unicode);
@@ -438,6 +443,14 @@ mod tests {
 
         assert_eq!(cmap.get(0x0001, 2), Some(vec![0x66, 0x66]));
         assert_eq!(cmap.get(0x0002, 2), Some(vec![0x66, 0x66]));
+    }
+
+    #[test]
+    fn codes_past_the_end_of_a_short_bfrange_array_are_not_mapped() {
+        let cmap = cmap_from("1 beginbfrange\n<0001> <0005> [<0041> <0042>]\nendbfrange");
+
+        assert_eq!(cmap.get(0x0002, 2), Some(vec![0x42]));
+        assert_eq!(cmap.get(0x0003, 2), None);
     }
 
     #[test]
