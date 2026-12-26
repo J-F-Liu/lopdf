@@ -19,6 +19,7 @@ use nom::{AsChar, IResult, Input, Parser};
 
 pub(crate) mod cmap_parser;
 mod inline_image_parser;
+pub(crate) mod type1_parser;
 
 pub(crate) type ParserInput<'a> = &'a [u8];
 // Change this to something else that implements ParseError to get a
