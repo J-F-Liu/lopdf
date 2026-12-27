@@ -469,13 +469,28 @@ impl Document {
         Ok(())
     }
 
+    /// The result of asking to decrypt a document that is not currently encrypted: a no-op
+    /// when decryption already happened, an error when there was never anything to decrypt.
+    fn already_decrypted(&self) -> Result<()> {
+        if self.was_encrypted() {
+            Ok(())
+        } else {
+            Err(Error::NotEncrypted)
+        }
+    }
+
     /// Replaces all encrypted Strings and Streams with their decrypted contents
     ///
     /// An object that cannot be decrypted does not stop the rest of the document from being
     /// decrypted; the first error is returned once the whole document has been visited.
+    ///
+    /// A document that loading already decrypted — because its user password is empty, or a
+    /// password was supplied while loading — is left as it is, so calling this unconditionally
+    /// cannot decrypt the plaintext a second time. A document that was never encrypted is
+    /// rejected with [`Error::NotEncrypted`].
     pub fn decrypt(&mut self, password: &str) -> Result<()> {
         if !self.is_encrypted() {
-            return Err(Error::NotEncrypted);
+            return self.already_decrypted();
         }
 
         let algorithm = PasswordAlgorithm::try_from(&*self)?;
@@ -489,7 +504,7 @@ impl Document {
         P: AsRef<[u8]>,
     {
         if !self.is_encrypted() {
-            return Err(Error::NotEncrypted);
+            return self.already_decrypted();
         }
 
         self.authenticate_raw_password(&password)?;
