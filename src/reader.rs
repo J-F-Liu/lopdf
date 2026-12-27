@@ -1357,6 +1357,8 @@ impl<'a> Reader<'a> {
         let is_encrypted = self.document.trailer.get(b"Encrypt").is_ok();
         let zero_length_streams = Mutex::new(vec![]);
         let object_streams = Mutex::new(vec![]);
+        // Objects that are where the xref says, but cannot be parsed.
+        let unreadable = Mutex::new(HashSet::new());
 
         // Map each compressed object to its xref container, so stale ObjStm copies (e.g. from
         // linearization first-page sections) cannot override the correct version. A free entry
@@ -1427,6 +1429,14 @@ impl<'a> Reader<'a> {
                         }
                         // Lenient loading logs and skips malformed objects; strict loading fails.
                         error!("Object load error at offset {}: {e:?}", offset);
+                        let header = format!("{id} {generation} obj");
+                        if self
+                            .buffer
+                            .get(offset..)
+                            .is_some_and(|rest| rest.starts_with(header.as_bytes()))
+                        {
+                            unreadable.lock().unwrap().insert(id);
+                        }
                         return if self.strict { Err(e) } else { Ok(None) };
                     }
                 };
@@ -1508,9 +1518,13 @@ impl<'a> Reader<'a> {
             .collect();
         self.document.objects = objects?;
 
-        // Only add entries, but never replace entries
+        // Only add entries, but never replace entries. An object stream copy of an unreadable
+        // object is out of date, so it is not added either.
+        let unreadable = unreadable.into_inner().unwrap();
         for (id, entry) in object_streams.into_inner().unwrap() {
-            self.document.objects.entry(id).or_insert(entry);
+            if !unreadable.contains(&id.0) {
+                self.document.objects.entry(id).or_insert(entry);
+            }
         }
 
         for object_id in zero_length_streams.into_inner().unwrap() {
@@ -3042,6 +3056,33 @@ startxref
         .as_bytes(),
     );
     (buffer, xref_pos)
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn unreadable_update_does_not_revive_the_copy_in_an_object_stream() {
+    // The update rewrites object 3 as a plain object with an integer that does not fit i64.
+    let (mut buffer, prev) = hybrid_reference_file();
+    let o3 = buffer.len();
+    buffer.extend_from_slice(b"3 0 obj\n<< /X 99999999999999999999 >>\nendobj\n");
+    let xref_pos = buffer.len();
+    buffer.extend_from_slice(
+        format!(
+            "xref
+3 1
+{o3:010} 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R /Prev {prev} >>
+startxref
+{xref_pos}
+%%EOF
+"
+        )
+        .as_bytes(),
+    );
+
+    let loaded = Document::load_mem(&buffer).unwrap();
+    assert!(!loaded.objects.contains_key(&(3, 0)));
 }
 
 #[cfg(all(test, not(feature = "async")))]
