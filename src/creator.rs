@@ -502,6 +502,29 @@ pub mod tests {
 
     #[cfg(feature = "font_embedding")]
     #[test]
+    fn test_font_descriptor_metrics_are_in_glyph_space() {
+        let mut font_file = std::fs::read("./assets/fonts/Montserrat-Regular.ttf").unwrap();
+        // The font has 1000 units per em. Declaring 2000 in its `head` table makes every metric
+        // half as large in text space.
+        let tables = usize::from(u16::from_be_bytes([font_file[4], font_file[5]]));
+        let head = font_file[12..12 + 16 * tables]
+            .chunks(16)
+            .find(|record| &record[..4] == b"head")
+            .map(|record| u32::from_be_bytes(record[8..12].try_into().unwrap()) as usize)
+            .unwrap();
+        font_file[head + 18..head + 20].copy_from_slice(&2000u16.to_be_bytes());
+
+        let font_data = FontData::new(&font_file, "MyFont".to_string());
+
+        assert_eq!(font_data.font_bbox, (-196, -230, 793, 509));
+        assert_eq!(font_data.ascent, 484);
+        assert_eq!(font_data.descent, -126);
+        assert_eq!(font_data.cap_height, 350);
+        assert_eq!(font_data.stem_v, 129);
+    }
+
+    #[cfg(feature = "font_embedding")]
+    #[test]
     fn test_add_font_keeps_given_widths() {
         let font_file = std::fs::read("./assets/fonts/Montserrat-Regular.ttf").unwrap();
         let mut font_data = FontData::new(&font_file, "MyFont".to_string());
