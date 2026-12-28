@@ -937,13 +937,20 @@ fn replace_partial_in_array(
     Ok(replacement_count)
 }
 
+/// Encode `text`, using `default_char` for each character the encoding has no code for.
 fn encode_with_fallback(encoding: &Encoding, text: &str, default_char: &str) -> Vec<u8> {
-    let encoded = Document::encode_text(encoding, text);
-    if !encoded.is_empty() {
-        return encoded;
-    }
+    let mut scratch = [0u8; 4];
+    let has_unmappable = text
+        .chars()
+        .any(|c| Document::encode_text(encoding, c.encode_utf8(&mut scratch)).is_empty());
 
-    encode(encoding, text, default_char)
+    if has_unmappable {
+        text.chars()
+            .flat_map(|c| encode_one(encoding, c, default_char))
+            .collect()
+    } else {
+        Document::encode_text(encoding, text)
+    }
 }
 
 /// Decode a cross-reference stream, bounding its decompressed content by
