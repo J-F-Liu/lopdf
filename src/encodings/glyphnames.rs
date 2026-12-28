@@ -19,15 +19,23 @@ impl Glyph {
 }
 
 impl Glyph {
-    /// Read a `uniXXXX` name, which the Adobe Glyph List Specification gives to the
+    /// Read a `uniXXXX` or `uXXXX` name, which the Adobe Glyph List Specification gives to the
     /// character with that code.
     fn from_uni_name(name: &[u8]) -> Option<Self> {
-        let digits = std::str::from_utf8(name.strip_prefix(b"uni")?).ok()?;
+        let digits = std::str::from_utf8(name.strip_prefix(b"uni").or_else(|| name.strip_prefix(b"u"))?).ok()?;
         if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let value = u16::from_str_radix(digits, 16).ok()?;
         char::from_u32(value.into()).map(|_| Self(value))
+    }
+
+    /// The name of the character that a variant glyph shows: `one` for `one.oldstyle`. The Adobe
+    /// Glyph List Specification drops everything from the first period on. `.notdef` has no
+    /// character.
+    pub(crate) fn variant_base_name(name: &[u8]) -> Option<&[u8]> {
+        let period = name.iter().position(|&b| b == b'.')?;
+        (period > 0).then(|| &name[..period])
     }
 }
 
@@ -71,6 +79,7 @@ macro_rules! glyphs {
                     .ok()
                     .map(|i| Self(by_name[i].1))
                     .or_else(|| Self::from_uni_name(name))
+                    .or_else(|| Self::from_name(Self::variant_base_name(name)?))
             }
         }
 
@@ -3866,5 +3875,12 @@ mod tests {
         assert_eq!(Glyph::from_name(b"uniDFFF"), None);
         assert_eq!(Glyph::from_name(b"uniD7FF"), Some(Glyph(0xD7FF)));
         assert_eq!(Glyph::from_name(b"uniE000"), Some(Glyph(0xE000)));
+        assert_eq!(Glyph::from_name(b"u20AC"), Some(Glyph(0x20ac)));
+        assert_eq!(Glyph::from_name(b"u20"), None);
+        assert_eq!(Glyph::from_name(b"one.oldstyle"), Some(Glyph::one));
+        assert_eq!(Glyph::from_name(b"a.sc.alt"), Some(Glyph::a));
+        assert_eq!(Glyph::from_name(b"uni20AC.tab"), Some(Glyph(0x20ac)));
+        assert_eq!(Glyph::from_name(b".notdef"), None);
+        assert_eq!(Glyph::from_name(b"not-a-glyph.alt"), None);
     }
 }
