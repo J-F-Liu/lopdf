@@ -1037,10 +1037,17 @@ impl Stream {
     }
 
     fn decompress_brotli_layer(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> FilterResult {
-        use brotli_decompressor::Decompressor;
-
         let output = decode_layer(initial_capacity(input.len(), limit), |output| {
-            Self::read_capped(Decompressor::new(input, 4096), output, limit)
+            #[cfg(all(feature = "brotlic", not(target_family = "wasm")))]
+            let reader = {
+                // Keep the Rust backend as a normal dependency so that builds
+                // without default features still support Brotli without a C compiler.
+                use brotli_decompressor as _;
+                brotlic::DecompressorReader::new(input)
+            };
+            #[cfg(any(not(feature = "brotlic"), target_family = "wasm"))]
+            let reader = brotli_decompressor::Decompressor::new(input, 4096);
+            Self::read_capped(reader, output, limit)
                 .map_err(|err| Error::InvalidStream(format!("Brotli decompression failed: {err}")))?;
             reject_over_limit(output.len(), limit)
         })?;
