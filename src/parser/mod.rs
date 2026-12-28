@@ -4,6 +4,7 @@ use crate::content::*;
 use crate::error;
 use crate::reader::ObjectCounter;
 use crate::xref::*;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::str::{self, FromStr};
 
@@ -19,6 +20,7 @@ use nom::{AsChar, IResult, Input, Parser};
 
 pub(crate) mod cmap_parser;
 mod inline_image_parser;
+use inline_image_parser::EodSearches;
 
 pub(crate) type ParserInput<'a> = &'a [u8];
 // Change this to something else that implements ParseError to get a
@@ -779,14 +781,14 @@ fn operand(input: ParserInput) -> NomResult<Object> {
     Ok((input, object))
 }
 
-fn operation(input: ParserInput) -> NomResult<Operation> {
+fn operation<'a>(input: ParserInput<'a>, searches: &Cell<EodSearches>) -> NomResult<'a, Operation> {
     map(
         preceded(
             // A comment consumes its end-of-line marker, so also skip any
             // white space that follows it (e.g. an indented next line).
             many0(terminated(comment, content_space)),
             alt((
-                inline_image_parser::inline_image_parser,
+                |input: ParserInput<'a>| inline_image_parser::inline_image_parser(input, searches),
                 terminated(pair(many0(operand), operator), content_space),
             )),
         ),
@@ -796,9 +798,12 @@ fn operation(input: ParserInput) -> NomResult<Operation> {
 }
 
 fn _content(input: ParserInput) -> NomResult<Content<Vec<Operation>>> {
+    let searches = Cell::default();
     delimited(
         content_space,
-        map(many0(operation), |operations| Content { operations }),
+        map(many0(|input| operation(input, &searches)), |operations| Content {
+            operations,
+        }),
         many0(terminated(comment, content_space)),
     )
     .parse(input)
@@ -817,6 +822,7 @@ pub struct ContentOperations<'a> {
     input: ParserInput<'a>,
     started: bool,
     finished: bool,
+    searches: EodSearches,
 }
 
 impl<'a> ContentOperations<'a> {
@@ -825,6 +831,7 @@ impl<'a> ContentOperations<'a> {
             input,
             started: false,
             finished: false,
+            searches: EodSearches::default(),
         }
     }
 
@@ -849,7 +856,10 @@ impl Iterator for ContentOperations<'_> {
             }
         }
         let len = self.input.len();
-        match operation(self.input) {
+        let searches = Cell::new(self.searches);
+        let result = operation(self.input, &searches);
+        self.searches = searches.get();
+        match result {
             // `many0` fails when its parser succeeds without consuming input.
             Ok((input, _)) if input.len() == len => self.fail(),
             Ok((input, operation)) => {
