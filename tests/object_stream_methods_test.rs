@@ -1,4 +1,6 @@
+use lopdf::xref::XrefEntry;
 use lopdf::{Document, Error, Object, ObjectStream, SaveOptions, Stream, dictionary};
+use std::collections::BTreeMap;
 
 #[test]
 fn test_object_stream_parse_empty() {
@@ -430,6 +432,57 @@ fn test_multiple_object_streams_in_document() {
         objstm_count >= 3,
         "Should have multiple object streams for 250+ objects"
     );
+}
+
+#[test]
+fn test_object_stream_indices_fit_in_xref_entries() {
+    let mut doc = Document::with_version("1.5");
+    let numbers: Vec<Object> = (0..66_000).map(|n| doc.add_object(Object::Integer(n)).into()).collect();
+    let numbers = doc.add_object(numbers);
+    let pages = doc.add_object(dictionary! { "Type" => "Pages", "Kids" => vec![], "Count" => 0 });
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages, "Numbers" => numbers });
+    doc.trailer.set("Root", catalog);
+
+    let options = SaveOptions::builder()
+        .use_object_streams(true)
+        .use_xref_streams(true)
+        .max_objects_per_stream(100_000)
+        .build();
+    let mut buffer = Vec::new();
+    doc.save_with_options(&mut buffer, options).unwrap();
+    let loaded = Document::load_mem(&buffer).unwrap();
+
+    let mut stream_members = BTreeMap::new();
+    for (&(id, _), object) in &loaded.objects {
+        if let Object::Stream(stream) = object
+            && stream.dict.has_type(b"ObjStm")
+        {
+            let first = usize::try_from(stream.dict.get(b"First").unwrap().as_i64().unwrap()).unwrap();
+            let content = stream.get_plain_content().unwrap();
+            let members: Vec<u32> = std::str::from_utf8(&content[..first])
+                .unwrap()
+                .split_ascii_whitespace()
+                .step_by(2)
+                .map(|number| number.parse().unwrap())
+                .collect();
+            stream_members.insert(id, members);
+        }
+    }
+
+    let mut compressed_count = 0;
+    for (&id, entry) in &loaded.reference_table.entries {
+        if let XrefEntry::Compressed { container, index } = entry {
+            assert_eq!(
+                stream_members[container][usize::from(*index)],
+                id,
+                "xref for object {id}"
+            );
+            compressed_count += 1;
+        }
+    }
+    assert_eq!(compressed_count, doc.objects.len());
+    assert_eq!(stream_members.len(), 2);
+    assert_eq!(stream_members.values().map(Vec::len).max(), Some(65_536));
 }
 
 #[test]
