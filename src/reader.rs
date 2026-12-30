@@ -1888,7 +1888,15 @@ impl<'a> Reader<'a> {
         let mut already_seen = HashSet::new();
         already_seen.insert(xref_start as i64);
         let mut prev_xref_start = trailer.remove(b"Prev");
-        while let Some(prev) = prev_xref_start.and_then(|offset| offset.as_i64().ok()) {
+        while let Some(prev_obj) = prev_xref_start {
+            let prev = match prev_obj {
+                Object::Integer(offset) => offset,
+                Object::Reference((number, generation)) if !self.strict => {
+                    warn!("trailer /Prev is an indirect reference ({number} {generation} R); using {number} as offset");
+                    i64::from(number)
+                }
+                _ => return Err(Error::Xref(XrefError::PrevStart)),
+            };
             if already_seen.contains(&prev) {
                 break;
             }
@@ -3616,3 +3624,49 @@ fn object_stream_cache_skips_containers_failing_before_decode() {
     }
     assert!(reader.object_streams.lock().unwrap().is_empty());
 }
+#[cfg(all(test, not(feature = "async")))]
+fn incremental_pdf_with_prev_reference() -> Vec<u8> {
+    let header = "%PDF-1.4\n";
+    let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+    let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n";
+    let o1 = header.len();
+    let o2 = o1 + obj1.len();
+    let o3 = o2 + obj2.len();
+    let prev = o3 + obj3.len();
+    let mut buffer = format!(
+        "{header}{obj1}{obj2}{obj3}xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{prev}\n%%EOF\n"
+    );
+    let new3 = buffer.len();
+    buffer.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>\nendobj\n");
+    let xref_pos = buffer.len();
+    buffer.push_str(&format!(
+        "xref\n3 1\n{new3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Prev {prev} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+    ));
+    buffer.into_bytes()
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn prev_indirect_reference_is_followed_in_lenient_mode() {
+    let buffer = incremental_pdf_with_prev_reference();
+    let loaded = Document::load_mem(&buffer).unwrap();
+    assert_eq!(loaded.xref_section_count, 2);
+    assert_eq!(loaded.objects.len(), 3);
+    assert!(loaded.get_object((1, 0)).is_ok());
+    assert!(loaded.get_object((2, 0)).is_ok());
+    assert!(loaded.get_object((3, 0)).is_ok());
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn prev_indirect_reference_is_rejected_in_strict_mode() {
+    let buffer = incremental_pdf_with_prev_reference();
+    let strict = LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    let err = Document::load_mem_with_options(&buffer, strict).unwrap_err();
+    assert!(matches!(err, Error::Xref(XrefError::PrevStart)));
+}
+
