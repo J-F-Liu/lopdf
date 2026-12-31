@@ -2178,6 +2178,33 @@ mod tests {
         doc
     }
 
+    /// `/ToUnicode /Identity-H`, a name instead of a CMap stream, maps each two-byte code to
+    /// the same UTF-16 code unit.
+    #[test]
+    fn extract_text_reads_a_tounicode_given_as_an_identity_name() {
+        use crate::{Object, StringFormat};
+
+        for name in ["Identity-H", "Identity-V"] {
+            let mut doc = doc_with_type0_font(&|_| "Identity-H".into());
+            let font = doc
+                .objects
+                .values_mut()
+                .find_map(|obj| obj.as_dict_mut().ok().filter(|dict| dict.has_type(b"Font")))
+                .expect("font object exists");
+            font.set("ToUnicode", name);
+            let page_id = doc.page_iter().next().unwrap();
+            let mut content = doc.get_and_decode_page_content(page_id).unwrap();
+            let shown = content.operations.iter_mut().find(|op| op.operator == "Tj").unwrap();
+            shown.operands[0] = Object::String(vec![0x30, 0x6E, 0x00, 0xFD], StringFormat::Hexadecimal);
+            doc.change_page_content(page_id, content.encode().unwrap()).unwrap();
+
+            assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "のý", "{name}");
+
+            doc.replace_text(1, "のý", "ýの", None).unwrap();
+            assert_eq!(shown_bytes(&doc), [0x00, 0xFD, 0x30, 0x6E], "{name}");
+        }
+    }
+
     /// The bytes of the first `Tj` string on page 1.
     fn shown_bytes(doc: &crate::Document) -> Vec<u8> {
         let page_id = doc.page_iter().next().unwrap();

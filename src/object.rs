@@ -454,6 +454,17 @@ impl Dictionary {
         // predefined CJK CMAPs other than those in SimpleEncoding; and the fallback
         // font when `BaseEncoding` is undefined (Table 114, 9.6.6.1).
         let result = (|| {
+            // Some producers name an identity CMap instead of embedding one: each two-byte code
+            // is then its own UTF-16 code unit.
+            if self.has_identity_encoding(doc)
+                && matches!(
+                    self.get_deref(b"ToUnicode", doc).and_then(Object::as_name),
+                    Ok(b"Identity-H" | b"Identity-V")
+                )
+            {
+                return Ok(Encoding::SimpleEncoding(b"Identity-H"));
+            }
+
             // A ToUnicode CMap is the first method for mapping character codes to Unicode
             // (ISO 32000-1, 9.10.2), so it wins over /Encoding; /Encoding is used when the
             // font has no ToUnicode CMap or it cannot be read.
