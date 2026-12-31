@@ -317,10 +317,7 @@ impl Document {
 
     /// Return dictionary with encryption information
     pub fn get_encrypted(&self) -> Result<&Dictionary> {
-        self.trailer
-            .get(b"Encrypt")
-            .and_then(Object::as_reference)
-            .and_then(|id| self.get_dictionary(id))
+        self.trailer.get_deref(b"Encrypt", self).and_then(Object::as_dict)
     }
 
     /// Return true if PDF document is currently encrypted
@@ -469,13 +466,28 @@ impl Document {
         Ok(())
     }
 
+    /// The result of asking to decrypt a document that is not currently encrypted: a no-op
+    /// when decryption already happened, an error when there was never anything to decrypt.
+    fn already_decrypted(&self) -> Result<()> {
+        if self.was_encrypted() {
+            Ok(())
+        } else {
+            Err(Error::NotEncrypted)
+        }
+    }
+
     /// Replaces all encrypted Strings and Streams with their decrypted contents
     ///
     /// An object that cannot be decrypted does not stop the rest of the document from being
     /// decrypted; the first error is returned once the whole document has been visited.
+    ///
+    /// A document that loading already decrypted — because its user password is empty, or a
+    /// password was supplied while loading — is left as it is, so calling this unconditionally
+    /// cannot decrypt the plaintext a second time. A document that was never encrypted is
+    /// rejected with [`Error::NotEncrypted`].
     pub fn decrypt(&mut self, password: &str) -> Result<()> {
         if !self.is_encrypted() {
-            return Err(Error::NotEncrypted);
+            return self.already_decrypted();
         }
 
         let algorithm = PasswordAlgorithm::try_from(&*self)?;
@@ -489,20 +501,21 @@ impl Document {
         P: AsRef<[u8]>,
     {
         if !self.is_encrypted() {
-            return Err(Error::NotEncrypted);
+            return self.already_decrypted();
         }
 
         self.authenticate_raw_password(&password)?;
 
-        // Find the ID of the encryption dict; we'll want to skip it when decrypting
-        let encryption_obj_id = self.trailer.get(b"Encrypt").and_then(Object::as_reference)?;
+        // Find the ID of the encryption dict; we'll want to skip it when decrypting. There is none
+        // when the dictionary is written directly in the trailer.
+        let encryption_obj_id = self.trailer.get(b"Encrypt").and_then(Object::as_reference).ok();
 
         let mut state = EncryptionState::decode(&*self, password)?;
         let mut first_error = None;
 
         for (&id, obj) in self.objects.iter_mut() {
             // The encryption dictionary is not encrypted, leave it alone
-            if id == encryption_obj_id {
+            if Some(id) == encryption_obj_id {
                 continue;
             }
 
@@ -545,13 +558,15 @@ impl Document {
             self.objects.entry(id).or_insert(entry);
         }
 
-        let object_id = self.trailer.remove(b"Encrypt").unwrap().as_reference()?;
-        self.objects.remove(&object_id);
+        self.trailer.remove(b"Encrypt");
+        if let Some(object_id) = encryption_obj_id {
+            self.objects.remove(&object_id);
+        }
 
         // Remember the original /Encrypt id so an incremental save can point the appended
         // trailer at the still-intact dictionary in the previous revision.
         // See `IncrementalDocument::save_internal`.
-        state.encrypt_object_id = Some(object_id);
+        state.encrypt_object_id = encryption_obj_id;
 
         self.encryption_state = Some(state);
 

@@ -213,10 +213,12 @@ impl Document {
         // Group the objects that go into object streams, borrowed: a stream is serialized from the
         // objects where they are, so saving does not hold a second copy of them.
         // The builder of `SaveOptions` reads 0 as the default; so does a config filled in by hand.
+        // A compressed cross-reference entry stores its zero-based index as a u16.
         let max_objects = match options.object_stream_config.max_objects_per_stream {
             0 => crate::ObjectStreamConfig::default().max_objects_per_stream,
             max_objects => max_objects,
-        };
+        }
+        .min(usize::from(u16::MAX) + 1);
         let mut object_streams: Vec<Vec<(ObjectId, &Object)>> = Vec::new();
         let mut objects_to_write_directly = Vec::new();
 
@@ -265,7 +267,7 @@ impl Document {
                     obj_id.0,
                     XrefEntry::Compressed {
                         container: stream_id,
-                        index: index_in_stream as u16,
+                        index: u16::try_from(index_in_stream).expect("object stream index fits in u16"),
                     },
                 );
             }
@@ -357,10 +359,9 @@ impl IncrementalDocument {
     }
 
     /// Reject the two cases we still cannot handle: a document that arrived
-    /// still-encrypted (no password was supplied), and the inconsistent case
-    /// of `encryption_state` set but `encrypt_object_id` missing (which should
-    /// not occur in practice — `decrypt_raw` records the id — but we guard
-    /// against it defensively).
+    /// still-encrypted (no password was supplied), and one whose `/Encrypt`
+    /// dictionary was written directly in the trailer, so that there is no
+    /// object for the appended trailer to point back at.
     fn check_incremental_save_supported(&self) -> Result<()> {
         let prev = self.get_prev_documents();
         if prev.is_encrypted() {
@@ -377,7 +378,7 @@ impl IncrementalDocument {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "cannot incrementally save this decrypted document: \
-                 the /Encrypt object id was not recorded during decryption",
+                 its /Encrypt dictionary is not an indirect object",
             ));
         }
         Ok(())

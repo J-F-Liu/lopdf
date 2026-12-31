@@ -13,7 +13,7 @@ The PDF 2.0 specification is available [here](https://www.pdfa.org/announcing-no
 
 ## Requirements
 
-- **Rust 1.85 or later** - Required for Rust 2024 edition features and object streams support
+- **Rust 1.89 or later** (see `rust-version` in [Cargo.toml](Cargo.toml))
 - To check your Rust version: `rustc --version`
 - To update Rust: `rustup update`
 
@@ -24,6 +24,7 @@ The PDF 2.0 specification is available [here](https://www.pdfa.org/announcing-no
 | `chrono-clock` | ✅ | `chrono` plus its `clock` feature: conversions to and from `DateTime<Local>`, the reading machine's own zone. Brings `iana-time-zone` and its per-platform chain. |
 | `rayon` | ✅ | Parallel object-stream and cross-reference parsing. |
 | `saslprep` | ✅ | SASLprep (RFC 4013) for the passwords of AES-256 encryption (revisions 5 and 6), as ISO 32000-2 asks. Brings `stringprep` and the Unicode tables it normalizes with. |
+| `brotlic` | | Decode `/BrotliDecode` streams with the Brotli C library via `brotlic`. Applications already linking this library can share one decoder. Requires a C compiler on native targets. WebAssembly keeps the Rust decoder. |
 | `chrono` | | Conversions to and from `DateTime<FixedOffset>` and `DateTime<Utc>`, which is all a PDF date can express. Costs `chrono` and `num-traits`, nothing else. |
 | `jiff` | | Conversions to and from `jiff::ZonedDateTime` and `jiff::Timestamp`. Resolves named zones, so it needs a timezone database — bundled into the binary on Windows and on any wasm target. |
 | `time` | | Conversions to and from `time::OffsetDateTime` and `time::PrimitiveDateTime`. |

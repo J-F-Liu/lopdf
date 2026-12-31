@@ -647,7 +647,13 @@ impl Dictionary {
                     // the base encoding. The other codes keep theirs.
                     if let Some(glyph) = Glyph::from_name(name) {
                         map.insert(current_code, glyph);
-                        inverse.insert(glyph, current_code);
+                        // Text is written with the plain glyph if the array has both `one` and
+                        // `one.oldstyle`.
+                        if Glyph::variant_base_name(name).is_some() {
+                            inverse.entry(glyph).or_insert(current_code);
+                        } else {
+                            inverse.insert(glyph, current_code);
+                        }
                     }
                     current_code = current_code.wrapping_add(1);
                 }
@@ -1037,10 +1043,17 @@ impl Stream {
     }
 
     fn decompress_brotli_layer(input: &[u8], params: Option<&Dictionary>, limit: Option<usize>) -> FilterResult {
-        use brotli_decompressor::Decompressor;
-
         let output = decode_layer(initial_capacity(input.len(), limit), |output| {
-            Self::read_capped(Decompressor::new(input, 4096), output, limit)
+            #[cfg(all(feature = "brotlic", not(target_family = "wasm")))]
+            let reader = {
+                // Keep the Rust backend as a normal dependency so that builds
+                // without default features still support Brotli without a C compiler.
+                use brotli_decompressor as _;
+                brotlic::DecompressorReader::new(input)
+            };
+            #[cfg(any(not(feature = "brotlic"), target_family = "wasm"))]
+            let reader = brotli_decompressor::Decompressor::new(input, 4096);
+            Self::read_capped(reader, output, limit)
                 .map_err(|err| Error::InvalidStream(format!("Brotli decompression failed: {err}")))?;
             reject_over_limit(output.len(), limit)
         })?;
@@ -1132,14 +1145,9 @@ impl Stream {
         decode_layer(0, |output| {
             let mut buffer: u32 = 0;
             let mut count = 0;
-            // Check for EOD marker
-            let input_no_eod = if input.len() >= 2 && &input[input.len() - 2..] == b"~>" {
-                &input[..input.len() - 2]
-            } else {
-                log::warn!("ASCII85 stream is missing its EOD marker");
-                input
-            };
-            for &ch in input_no_eod {
+            let mut seen_eod = false;
+            let mut chars = input.iter().peekable();
+            while let Some(&ch) = chars.next() {
                 // ASCII85 amplifies up to 4x (each `z` is four zero bytes), so bound the output
                 // here; each iteration adds at most 4 bytes, so it never exceeds max + 4.
                 reject_over_limit(output.len(), limit)?;
@@ -1157,8 +1165,21 @@ impl Stream {
                     continue;
                 }
 
-                if !(b'!'..=b'u').contains(&ch) {
+                if ch == b'~' {
+                    // The end-of-data marker is `~>`, with whitespace allowed
+                    // between its two characters as in inline images.
+                    while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                        chars.next();
+                    }
+                    if chars.next() != Some(&b'>') {
+                        return Err(DecompressError::Ascii85("invalid character").into());
+                    }
+                    seen_eod = true;
                     break;
+                }
+
+                if !(b'!'..=b'u').contains(&ch) {
+                    return Err(DecompressError::Ascii85("invalid character").into());
                 }
                 // A group must encode a value below 2^32. Both the multiply and the add can carry
                 // past u32::MAX, so guard both.
@@ -1173,6 +1194,14 @@ impl Stream {
                     buffer = 0;
                     count = 0;
                 }
+            }
+
+            if !seen_eod {
+                log::warn!("ASCII85 stream is missing its EOD marker");
+            }
+
+            if count == 1 {
+                return Err(DecompressError::Ascii85("single character in final group").into());
             }
 
             if count > 0 {
@@ -1538,6 +1567,24 @@ mod test {
                 "input {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_decode_ascii85_invalid_character() {
+        // Characters outside `!`..=`u` (other than whitespace, `z` and the
+        // `~>` end-of-data marker) must not silently truncate the stream,
+        // and a final group of a single character cannot encode a byte.
+        for input in [&b"87cURvD_*#~>"[..], b"87cURy~>", b"8~>", b"87cUR~x"] {
+            let out = Stream::decode_ascii85(input, None);
+            assert!(
+                matches!(out, Err(Error::Decompress(DecompressError::Ascii85(_)))),
+                "expected {input:?} to be rejected, got {out:?}"
+            );
+        }
+        // The end-of-data marker ends the data even when whitespace follows
+        // or separates its two characters.
+        assert_eq!(Stream::decode_ascii85(b"88/~> \n", None).unwrap(), vec![72, 105]);
+        assert_eq!(Stream::decode_ascii85(b"88/~ >", None).unwrap(), vec![72, 105]);
     }
 
     #[test]

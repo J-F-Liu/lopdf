@@ -45,6 +45,38 @@ fn brotli_filter_decodes_and_honors_output_limit() {
     ));
 }
 
+#[cfg(all(feature = "brotlic", not(target_family = "wasm")))]
+#[test]
+fn native_brotli_matches_rust_across_multiple_reads() {
+    use std::io::Write;
+
+    let mut encoder = brotlic::CompressorWriter::new(Vec::new());
+    encoder.write_all(&PAYLOAD.repeat(2048)).unwrap();
+    let compressed = encoder.into_inner().unwrap();
+    let mut expected = Vec::new();
+    brotli_decompressor::BrotliDecompress(&mut compressed.as_slice(), &mut expected).unwrap();
+
+    let stream = brotli_stream(&compressed);
+    assert_eq!(
+        stream.decompressed_content_with_limit(expected.len()).unwrap(),
+        expected
+    );
+    assert!(matches!(
+        stream.decompressed_content_with_limit(4096),
+        Err(Error::Decompress(DecompressError::MemoryLimitExceeded { limit: 4096 }))
+    ));
+}
+
+#[test]
+fn brotli_filter_rejects_truncated_input() {
+    let stream = brotli_stream(&COMPRESSED_PAYLOAD[..COMPRESSED_PAYLOAD.len() - 1]);
+    assert!(matches!(stream.decompressed_content(), Err(Error::InvalidStream(_))));
+    assert!(matches!(
+        stream.decompressed_content_with_limit(PAYLOAD.len()),
+        Err(Error::InvalidStream(_))
+    ));
+}
+
 #[test]
 fn brotli_filter_is_bounded_before_the_next_filter_layer() {
     let mut dict = Dictionary::new();

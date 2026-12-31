@@ -49,7 +49,7 @@ fn outline_skips_children_that_were_never_added() {
 
     let outline_id = doc.build_outline().unwrap();
     let outline = doc.get_dictionary(outline_id).unwrap();
-    assert_eq!(outline.get(b"Count").unwrap().as_i64().unwrap(), 1);
+    assert_eq!(outline.get(b"Count").unwrap().as_i64().unwrap(), 2);
 
     let item = doc
         .get_dictionary(outline.get(b"First").unwrap().as_reference().unwrap())

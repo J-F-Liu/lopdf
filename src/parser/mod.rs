@@ -436,7 +436,16 @@ fn stream<'a>(
     let Ok(length) = usize::try_from(length) else {
         return Err(invalid_length());
     };
-    match terminated(take(length), pair(opt(eol), tag(&b"endstream"[..]))).parse(i) {
+    // Some writers put a space before endstream. Skip only PDF whitespace
+    // after the declared bytes, never comments or part of the payload.
+    let separator = |input| {
+        if reader.strict {
+            map(opt(eol), |_| ()).parse(input)
+        } else {
+            content_space(input)
+        }
+    };
+    match terminated(take(length), pair(separator, tag(&b"endstream"[..]))).parse(i) {
         Ok((remaining, data)) => Ok((remaining, Object::Stream(Stream::new(dict, data.to_vec())))),
         Err(_) if recover_length && !reader.strict => {
             // Stay within the xref-derived object boundary: the first `i.len() - bound` bytes.

@@ -937,13 +937,20 @@ fn replace_partial_in_array(
     Ok(replacement_count)
 }
 
+/// Encode `text`, using `default_char` for each character the encoding has no code for.
 fn encode_with_fallback(encoding: &Encoding, text: &str, default_char: &str) -> Vec<u8> {
-    let encoded = Document::encode_text(encoding, text);
-    if !encoded.is_empty() {
-        return encoded;
-    }
+    let mut scratch = [0u8; 4];
+    let has_unmappable = text
+        .chars()
+        .any(|c| Document::encode_text(encoding, c.encode_utf8(&mut scratch)).is_empty());
 
-    encode(encoding, text, default_char)
+    if has_unmappable {
+        text.chars()
+            .flat_map(|c| encode_one(encoding, c, default_char))
+            .collect()
+    } else {
+        Document::encode_text(encoding, text)
+    }
 }
 
 /// Decode a cross-reference stream, bounding its decompressed content by
@@ -1914,6 +1921,29 @@ mod tests {
         );
 
         assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hi caf\u{e9}");
+    }
+
+    /// A `/Differences` name with a suffix, such as `one.oldstyle`, is a variant of the character
+    /// before the period. Text is written back with the plain glyph if the array has both.
+    #[test]
+    fn differences_read_variant_glyph_names_and_write_plain_ones() {
+        use crate::Document;
+
+        let font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "Encoding" => dictionary! {
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => vec![
+                    1.into(), "a.sc".into(), "one".into(), "one.oldstyle".into(), "u20AC".into(),
+                ],
+            },
+        };
+        let doc = Document::new();
+        let encoding = font.get_font_encoding(&doc).unwrap();
+
+        assert_eq!(encoding.bytes_to_string(b"\x01\x02\x03\x04").unwrap(), "a11\u{20ac}");
+        assert_eq!(encoding.string_to_bytes("a1"), b"\x01\x02");
     }
 
     /// A font dictionary without `/Type` (as some form producers write them) is still read

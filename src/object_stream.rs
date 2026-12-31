@@ -33,6 +33,7 @@ pub struct ObjectStreamBuilder {
 
 #[derive(Debug, Clone)]
 pub struct ObjectStreamConfig {
+    /// Maximum objects per stream. The writer caps this at 65,536.
     pub max_objects_per_stream: usize,
     pub compression_level: u32,
 }

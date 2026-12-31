@@ -71,7 +71,7 @@ impl SaveOptionsBuilder {
         self
     }
 
-    /// Set maximum objects per stream
+    /// Set maximum objects per stream. The writer caps this at 65,536.
     pub fn max_objects_per_stream(mut self, value: usize) -> Self {
         self.max_objects_per_stream = value;
         self

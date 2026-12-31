@@ -1,5 +1,5 @@
 use lopdf::{
-    Document, Stream,
+    Document, Object, Stream,
     content::{Content, Operation},
     dictionary,
 };
@@ -177,4 +177,68 @@ fn encode_does_not_keep_a_stale_abbreviated_length_on_inline_images() {
         let image = decoded.operations[1].operands[0].as_stream().unwrap();
         assert_eq!(image.content, b"abcd");
     }
+}
+
+/// The operators of the page's content.
+fn page_operators(doc: &Document, page_id: (u32, u16)) -> Vec<String> {
+    let content = doc.get_and_decode_page_content(page_id).unwrap();
+    content.operations.into_iter().map(|op| op.operator).collect()
+}
+
+fn image() -> Stream {
+    let dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => 1,
+        "Height" => 1,
+        "ColorSpace" => "DeviceGray",
+        "BitsPerComponent" => 8,
+    };
+    Stream::new(dict, vec![0])
+}
+
+#[test]
+fn insert_image_into_a_page_without_contents() {
+    let empty_pages = [
+        dictionary! { "Type" => "Page" },
+        dictionary! { "Type" => "Page", "Contents" => Object::Null },
+        dictionary! { "Type" => "Page", "Contents" => Vec::<Object>::new() },
+    ];
+    for page in empty_pages {
+        let mut doc = Document::with_version("1.5");
+        let page_id = doc.add_object(page);
+
+        doc.insert_image(page_id, image(), (10.0, 20.0), (30.0, 40.0)).unwrap();
+        assert_eq!(page_operators(&doc, page_id), ["q", "cm", "Do", "Q"]);
+        assert_eq!(doc.get_page_images(page_id).unwrap().len(), 1);
+
+        doc.insert_image(page_id, image(), (50.0, 20.0), (30.0, 40.0)).unwrap();
+        assert_eq!(
+            page_operators(&doc, page_id),
+            ["q", "cm", "Do", "Q", "q", "cm", "Do", "Q"]
+        );
+        assert_eq!(doc.get_page_images(page_id).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn insert_form_object_into_a_page_without_contents() {
+    let mut doc = Document::with_version("1.5");
+    let page_id = doc.add_object(dictionary! { "Type" => "Page" });
+
+    let form = lopdf::xobject::form(vec![0.0, 0.0, 10.0, 10.0], vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0], vec![]);
+    doc.insert_form_object(page_id, form).unwrap();
+    assert_eq!(page_operators(&doc, page_id), ["q", "Q", "Do"]);
+}
+
+#[test]
+fn change_page_content_of_a_page_without_contents() {
+    let mut doc = Document::with_version("1.5");
+    let page_id = doc.add_object(dictionary! { "Type" => "Page" });
+
+    doc.change_page_content(page_id, b"0 0 10 10 re f".to_vec()).unwrap();
+    assert_eq!(page_operators(&doc, page_id), ["re", "f"]);
+
+    // An ID that is not a page is still an error.
+    assert!(doc.change_page_content((99, 0), vec![]).is_err());
 }

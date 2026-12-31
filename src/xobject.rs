@@ -88,6 +88,13 @@ pub fn image_from(buffer: Vec<u8>) -> Result<Stream> {
 
     let format = image::guess_format(&buffer)?;
     if format == ImageFormat::Jpeg {
+        // The image crate reports a JPEG with four components as RGB, which it decodes it to.
+        if let Some((4, inverted)) = jpeg_components(&buffer) {
+            dict.set("ColorSpace", Object::Name(b"DeviceCMYK".to_vec()));
+            if inverted {
+                dict.set("Decode", [1, 0, 1, 0, 1, 0, 1, 0].map(Object::from).to_vec());
+            }
+        }
         // JPEG do not need to be decoded
         dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
         Ok(Stream::new(dict, buffer))
@@ -150,6 +157,33 @@ pub fn image_from(buffer: Vec<u8>) -> Result<Stream> {
     }
 }
 
+/// The number of components in the frame header of a JPEG, and whether an Adobe marker (APP14)
+/// comes before it. Adobe writes CMYK samples inverted, so that 0 is full ink.
+#[cfg(feature = "embed_image")]
+fn jpeg_components(jpeg: &[u8]) -> Option<(u8, bool)> {
+    let mut adobe = false;
+    // The segments start after the SOI marker.
+    let mut rest = jpeg.get(2..)?;
+    while let [0xFF, marker, tail @ ..] = rest {
+        if *marker == 0xFF {
+            // A marker can have fill bytes before it.
+            rest = &rest[1..];
+            continue;
+        }
+        let length = usize::from(u16::from_be_bytes([*tail.first()?, *tail.get(1)?]));
+        let segment = tail.get(2..length)?;
+        match marker {
+            // DHT, JPG and DAC, the others in this range are frame headers.
+            0xC4 | 0xC8 | 0xCC => {}
+            0xC0..=0xCF => return segment.get(5).map(|&components| (components, adobe)),
+            0xEE => adobe |= segment.starts_with(b"Adobe"),
+            _ => {}
+        }
+        rest = &tail[length..];
+    }
+    None
+}
+
 /// Get the `dimensions` and `color type` without decode, for performance
 #[cfg(feature = "embed_image")]
 fn get_dimensions_and_color_type(buffer: &Vec<u8>) -> Result<((u32, u32), ColorType)> {
@@ -186,6 +220,31 @@ async fn insert_image() {
     let img = xobject::image("assets/pdf_icon.jpg").unwrap();
     doc.insert_image(page_id, img, (100.0, 210.0), (400.0, 225.0)).unwrap();
     doc.save("test_5_image.pdf").unwrap();
+}
+
+#[cfg(feature = "embed_image")]
+#[test]
+fn cmyk_jpeg_is_embedded_as_cmyk() {
+    let decode = |stream: &Stream| stream.dict.get(b"Decode").and_then(Object::as_array).ok().cloned();
+    let inverted: Vec<Object> = [1, 0, 1, 0, 1, 0, 1, 0].map(Object::from).to_vec();
+
+    // Four squares in cyan, magenta, yellow and black, written by Pillow with an Adobe marker.
+    let mut jpeg = std::fs::read("assets/supported_color_type/Cmyk8.jpg").unwrap();
+    let image = image_from(jpeg.clone()).unwrap();
+    assert_eq!(image.dict.get(b"ColorSpace").unwrap(), &Object::from("DeviceCMYK"));
+    assert_eq!(decode(&image), Some(inverted));
+    assert_eq!(image.content, jpeg);
+
+    // Without the marker the samples are as PDF reads them.
+    assert_eq!(jpeg[2..11], *b"\xFF\xEE\x00\x0EAdobe");
+    jpeg.drain(2..18);
+    let image = image_from(jpeg).unwrap();
+    assert_eq!(image.dict.get(b"ColorSpace").unwrap(), &Object::from("DeviceCMYK"));
+    assert_eq!(decode(&image), None);
+
+    let image = xobject::image("assets/supported_color_type/Rgb8.jpg").unwrap();
+    assert_eq!(image.dict.get(b"ColorSpace").unwrap(), &Object::from("DeviceRGB"));
+    assert_eq!(decode(&image), None);
 }
 
 #[cfg(feature = "embed_image")]

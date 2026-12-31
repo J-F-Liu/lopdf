@@ -147,6 +147,24 @@ mod tests_with_parsing {
         assert_eq!(text, "Modified text! \n");
     }
 
+    #[test]
+    fn test_replace_partial_text_uses_default_char_for_each_missing_character() {
+        let mut doc = build_doc_with_tj_array(b"BT /F1 12 Tf (Hello World) Tj ET".to_vec());
+
+        assert_eq!(doc.replace_partial_text(1, "World", "W☃rld", None).unwrap(), 1);
+
+        assert_eq!(doc.extract_text(&[1]).unwrap(), "Hello W?rld\n");
+    }
+
+    #[test]
+    fn test_replace_partial_text_can_remove_a_whole_string() {
+        let mut doc = build_doc_with_tj_array(b"BT /F1 12 Tf (Hello) Tj ET".to_vec());
+
+        assert_eq!(doc.replace_partial_text(1, "Hello", "", None).unwrap(), 1);
+
+        assert_eq!(doc.extract_text(&[1]).unwrap(), "\n");
+    }
+
     fn get_mut() -> Result<bool> {
         let mut doc = Document::load("assets/example.pdf")?;
         let arr = doc
