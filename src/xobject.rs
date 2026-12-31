@@ -105,11 +105,19 @@ pub fn image_from(buffer: Vec<u8>) -> Result<Stream> {
             // can be used directly
             ColorType::L8 => img.into_bytes(),
             // need to remove alpha channel
-            ColorType::La8 => img.into_luma8().into_raw(),
+            ColorType::La8 => img
+                .into_luma_alpha8()
+                .pixels()
+                .map(|pixel| on_white(pixel.0[0], pixel.0[1], u8::MAX) as u8)
+                .collect(),
             // can be used directly
             ColorType::Rgb8 => img.into_bytes(),
             // need to remove alpha channel
-            ColorType::Rgba8 => img.into_rgb8().into_raw(),
+            ColorType::Rgba8 => img
+                .into_rgba8()
+                .pixels()
+                .flat_map(|&image::Rgba([r, g, b, a])| [r, g, b].map(|sample| on_white(sample, a, u8::MAX) as u8))
+                .collect(),
             // need to convert each 16-bit pixel to big-endian bytes
             ColorType::L16 => img
                 .into_luma16()
@@ -119,10 +127,10 @@ pub fn image_from(buffer: Vec<u8>) -> Result<Stream> {
                 .collect(),
             // need to remove alpha channel, then convert each 16-bit pixel to big-endian bytes
             ColorType::La16 => img
-                .into_luma16() // remove alpha channel
-                .into_raw()
-                .iter()
-                .flat_map(|&pixel| pixel.to_be_bytes()) // convert each 16-bit pixel to big-endian bytes
+                .into_luma_alpha16()
+                .pixels()
+                .map(|pixel| on_white(pixel.0[0], pixel.0[1], u16::MAX) as u16)
+                .flat_map(u16::to_be_bytes) // convert each 16-bit pixel to big-endian bytes
                 .collect(),
             // need to convert each 16-bit pixel to big-endian bytes
             ColorType::Rgb16 => img
@@ -133,10 +141,10 @@ pub fn image_from(buffer: Vec<u8>) -> Result<Stream> {
                 .collect(),
             // need to remove alpha channel, then convert each 16-bit pixel to big-endian bytes
             ColorType::Rgba16 => img
-                .into_rgb16() // remove alpha channel
-                .into_raw()
-                .iter()
-                .flat_map(|&pixel| pixel.to_be_bytes()) // convert each 16-bit pixel to big-endian bytes
+                .into_rgba16()
+                .pixels()
+                .flat_map(|&image::Rgba([r, g, b, a])| [r, g, b].map(|sample| on_white(sample, a, u16::MAX) as u16))
+                .flat_map(u16::to_be_bytes) // convert each 16-bit pixel to big-endian bytes
                 .collect(),
             // f32 not supported, maybe JPXDecode?
             ColorType::Rgb32F => return Err(Error::Unimplemented("ColorType::Rgb32F is not supported")),
@@ -155,6 +163,14 @@ pub fn image_from(buffer: Vec<u8>) -> Result<Stream> {
         let _ = img_object.compress();
         Ok(img_object)
     }
+}
+
+/// A sample of a pixel with the given alpha, painted on white. The image has no alpha channel in
+/// the PDF, and the color stored for a transparent pixel is arbitrary, often black.
+#[cfg(feature = "embed_image")]
+fn on_white(sample: impl Into<u32>, alpha: impl Into<u32>, max: impl Into<u32>) -> u32 {
+    let (sample, alpha, max) = (sample.into(), alpha.into(), max.into());
+    (sample * alpha + max * (max - alpha) + max / 2) / max
 }
 
 /// The number of components in the frame header of a JPEG, and whether an Adobe marker (APP14)
@@ -245,6 +261,36 @@ fn cmyk_jpeg_is_embedded_as_cmyk() {
     let image = xobject::image("assets/supported_color_type/Rgb8.jpg").unwrap();
     assert_eq!(image.dict.get(b"ColorSpace").unwrap(), &Object::from("DeviceRGB"));
     assert_eq!(decode(&image), None);
+}
+
+#[cfg(feature = "embed_image")]
+#[test]
+fn transparent_pixels_are_embedded_as_white() {
+    use image::{DynamicImage, ImageBuffer};
+
+    fn samples(image: impl Into<DynamicImage>) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.into().write_to(&mut png, ImageFormat::Png).unwrap();
+        image_from(png.into_inner()).unwrap().get_plain_content().unwrap()
+    }
+
+    // A transparent, a half transparent and an opaque pixel, all stored as black, and an opaque red.
+    let rgba = vec![0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 255, 200, 10, 20, 255];
+    let rgb = [255, 255, 255, 127, 127, 127, 0, 0, 0, 200, 10, 20];
+    let image: image::RgbaImage = ImageBuffer::from_raw(4, 1, rgba.clone()).unwrap();
+    assert_eq!(samples(image), rgb);
+
+    // The same with 16 bits per sample: 0x8080 for 128.
+    let rgba16 = rgba.iter().map(|&sample| u16::from(sample) * 0x101).collect();
+    let image: ImageBuffer<image::Rgba<u16>, Vec<u16>> = ImageBuffer::from_raw(4, 1, rgba16).unwrap();
+    assert_eq!(samples(image), rgb.map(|sample| [sample; 2]).as_flattened());
+
+    let image: image::GrayAlphaImage = ImageBuffer::from_raw(3, 1, vec![0, 0, 0, 128, 90, 255]).unwrap();
+    assert_eq!(samples(image), [255, 127, 90]);
+
+    let image: ImageBuffer<image::LumaA<u16>, Vec<u16>> =
+        ImageBuffer::from_raw(3, 1, vec![0, 0, 0, 0x8080, 0x1234, 0xFFFF]).unwrap();
+    assert_eq!(samples(image), [0xFF, 0xFF, 0x7F, 0x7F, 0x12, 0x34]);
 }
 
 #[cfg(feature = "embed_image")]
