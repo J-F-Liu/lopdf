@@ -614,7 +614,7 @@ pub fn header(input: ParserInput, strict: bool) -> Option<String> {
     .parse(input)
     .ok()?;
 
-    if strict && !trailing.is_empty() {
+    if strict && !trailing.iter().all(|&c| c == b' ' || c == b'\t') {
         return None;
     }
 
@@ -1112,6 +1112,12 @@ startxref
         // parse failure (the raw bytes are not valid UTF-8).
         let input = b"%PDF-1.3 \xb0\x9f\x92\x9c\x9f\xd4\xe0\xce\xd0\xd0\xd0\r1 0 obj\r";
         assert_eq!(header(test_span(input), true), None);
+    }
+
+    #[test]
+    fn header_with_trailing_whitespace_strict() {
+        let input = b"%PDF-1.5 \t\n%\xe2\xe3\xcf\xd3\n";
+        assert_eq!(header(test_span(input), true), Some("1.5".to_string()));
     }
 
     #[test]
