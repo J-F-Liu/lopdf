@@ -318,7 +318,11 @@ impl Document {
     }
 
     pub fn change_page_content(&mut self, page_id: ObjectId, content: Vec<u8>) -> Result<()> {
-        let contents = self.get_dictionary(page_id).and_then(|page| page.get(b"Contents"))?;
+        let contents = match self.get_dictionary(page_id)?.get(b"Contents") {
+            // `/Contents` is optional: a page without it is empty (ISO 32000-1, table 30).
+            Err(_) | Ok(Object::Null) => return self.add_page_contents(page_id, content),
+            Ok(contents) => contents,
+        };
         let contents = match contents {
             Object::Reference(id) => match self.get_object(*id) {
                 Ok(array @ Object::Array(_)) => array,
