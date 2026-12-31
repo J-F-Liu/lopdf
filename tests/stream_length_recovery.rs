@@ -36,6 +36,32 @@ fn pdf_with_stream(declared_length: usize, content: &[u8], trailer: &[u8]) -> Ve
 }
 
 #[test]
+fn whitespace_after_the_declared_stream_data_is_lenient_only() {
+    let strict = LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    // The final space in the second payload belongs to the stream.
+    for (content, trailer) in [
+        (&b"q"[..], &b" endstream\nendobj\n"[..]),
+        (b"q ", b"\t\0\x0C \r\nendstream\nendobj\n"),
+    ] {
+        let pdf = pdf_with_stream(content.len(), content, trailer);
+        let document = Document::load_mem(&pdf).unwrap();
+        let stream = document.get_object((4, 0)).unwrap().as_stream().unwrap();
+        assert_eq!(stream.content, content);
+        assert!(Document::load_mem_with_options(&pdf, strict.clone()).is_err());
+    }
+}
+
+#[test]
+fn lenient_load_still_needs_an_eol_to_recover_a_wrong_stream_length() {
+    let pdf = pdf_with_stream(0, b"q", b" endstream\nendobj\n");
+    let document = Document::load_mem(&pdf).unwrap();
+    assert!(document.get_object((4, 0)).is_err());
+}
+
+#[test]
 fn lenient_load_recovers_an_unambiguous_stream_length_mismatch() {
     let content = b"actual stream bytes";
     let pdf = pdf_with_stream(0, content, b"\nendstream\nendobj\n");
