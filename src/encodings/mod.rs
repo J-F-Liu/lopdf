@@ -136,7 +136,8 @@ impl Encoding<'_> {
                 bytes_to_string(map, bytes, out)?;
                 Ok(())
             }
-            Self::SimpleEncoding(name) if UNICODE_PREDEFINED_CMAPS.contains(name) => {
+            // `Identity-H` here is a font whose ToUnicode entry names that CMap.
+            Self::SimpleEncoding(name) if *name == b"Identity-H" || UNICODE_PREDEFINED_CMAPS.contains(name) => {
                 out.push_str(UTF_16BE.decode(bytes).0.as_ref());
                 Ok(())
             }
@@ -204,6 +205,7 @@ impl Encoding<'_> {
                 encode_utf16_be(text, out)
             }
             Self::SimpleEncoding(b"WinAnsiEncoding") => write_to_bytes(&WIN_ANSI_ENCODING, text, out),
+            Self::SimpleEncoding(b"Identity-H") => out.extend(text.encode_utf16().flat_map(u16::to_be_bytes)),
             Self::UnicodeMapEncoding(unicode_map) => {
                 for c in text.chars() {
                     let current_unicode_seq: Vec<u16> = c.encode_utf16(&mut [0u16; 2]).to_vec();
