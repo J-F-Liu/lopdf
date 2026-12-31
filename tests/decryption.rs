@@ -478,6 +478,47 @@ fn test_was_encrypted_method() {
     );
 }
 
+/// A document whose empty user password opens it is decrypted while loading, so a caller
+/// that then calls `decrypt` unconditionally must not decrypt the plaintext a second time:
+/// with RC4 that turns the content back into ciphertext and every page renders blank.
+#[test]
+fn test_decrypt_is_idempotent_after_loading_with_an_empty_user_password() {
+    let mut doc = document_with_pages(&["Opened by the empty password!"]);
+    for object in doc.objects.values_mut() {
+        if let Object::Stream(stream) = object {
+            stream.compress().unwrap();
+        }
+    }
+    encrypt(&mut doc, "owner", "");
+
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let mut loaded = Document::load_mem(&bytes).unwrap();
+    assert!(!loaded.is_encrypted(), "loading already decrypted the document");
+    assert!(loaded.was_encrypted());
+    assert!(extract_text(&loaded).contains("Opened by the empty password!"));
+
+    loaded.decrypt("").unwrap();
+    loaded.decrypt_raw(b"").unwrap();
+
+    assert!(!loaded.is_encrypted());
+    assert!(extract_text(&loaded).contains("Opened by the empty password!"));
+
+    let mut saved = Vec::new();
+    loaded.save_to(&mut saved).unwrap();
+    let reopened = Document::load_mem(&saved).unwrap();
+    assert!(extract_text(&reopened).contains("Opened by the empty password!"));
+}
+
+#[test]
+fn test_decrypt_rejects_a_document_that_was_never_encrypted() {
+    let mut doc = document_with_pages(&["Plaintext!"]);
+
+    assert!(matches!(doc.decrypt(""), Err(lopdf::Error::NotEncrypted)));
+    assert!(matches!(doc.decrypt_raw(b""), Err(lopdf::Error::NotEncrypted)));
+}
+
 fn locked_bytes() -> Vec<u8> {
     let mut doc = document_with_pages(&["locked"]);
     encrypt(&mut doc, "owner", "user");
