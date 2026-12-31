@@ -35,6 +35,8 @@ pub struct ObjectStreamBuilder {
 pub struct ObjectStreamConfig {
     /// Maximum objects per stream. The writer caps this at 65,536.
     pub max_objects_per_stream: usize,
+    /// Compression level (0-9, 0 = no compression). Applies to object streams
+    /// and to the cross-reference stream of a save with options.
     pub compression_level: u32,
 }
 

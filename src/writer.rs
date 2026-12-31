@@ -299,20 +299,40 @@ impl Document {
         trailer.set("Type", Name(b"XRef".to_vec()));
         // The cross-reference stream is the highest object number.
         trailer.set("Size", i64::from(last_id) + 1);
-        // `[u8, u32, u16]` per entry (the PDF default is `[1 2 1]`).
-        trailer.set("W", Array(vec![Integer(1), Integer(4), Integer(2)]));
-        let filter = if style.ascii {
+        trailer.set(
+            "W",
+            Array(XREF_ENTRY_WIDTHS.into_iter().map(|w| Integer(w as i64)).collect()),
+        );
+        let requested_filter = if style.ascii {
             XRefStreamFilter::ASCIIHexDecode
+        } else if style.compression_level > 0 {
+            XRefStreamFilter::FlateDecode
         } else {
             XRefStreamFilter::None
         };
-        let (stream, stream_length, indexes) = Writer::create_xref_steam(xref, filter)?;
+        let (stream, stream_length, indexes, filter) =
+            Writer::create_xref_steam(xref, requested_filter, style.compression_level)?;
         trailer.set("Index", indexes);
 
-        if filter == XRefStreamFilter::ASCIIHexDecode {
-            trailer.set("Filter", Name(b"ASCIIHexDecode".to_vec()));
-        } else {
-            trailer.remove(b"Filter");
+        match filter {
+            XRefStreamFilter::ASCIIHexDecode => {
+                trailer.set("Filter", Name(b"ASCIIHexDecode".to_vec()));
+                trailer.remove(b"DecodeParms");
+            }
+            XRefStreamFilter::FlateDecode => {
+                trailer.set("Filter", Name(b"FlateDecode".to_vec()));
+                trailer.set(
+                    "DecodeParms",
+                    dictionary! {
+                        "Predictor" => 12,
+                        "Columns" => XREF_ROW_WIDTH as i64,
+                    },
+                );
+            }
+            XRefStreamFilter::None => {
+                trailer.remove(b"Filter");
+                trailer.remove(b"DecodeParms");
+            }
         }
 
         trailer.set("Length", stream_length as i64);
@@ -476,10 +496,19 @@ impl IncrementalDocument {
 /// produce, instead of reimplementing the format.
 pub struct Writer;
 
+/// The `/W` of a cross-reference stream, `[u8, u32, u16]` per entry: the type, the offset or the
+/// containing object stream, and the generation or the index in that object stream.
+const XREF_ENTRY_WIDTHS: [usize; 3] = [1, 4, 2];
+const XREF_ROW_WIDTH: usize = XREF_ENTRY_WIDTHS[0] + XREF_ENTRY_WIDTHS[1] + XREF_ENTRY_WIDTHS[2];
+
+/// The bytes that `/Filter` and `/DecodeParms` add to the dictionary of a compressed cross-reference
+/// stream. This is their length in pretty output; without it they take 58 bytes.
+const XREF_FLATE_DICT_OVERHEAD: usize = 79;
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum XRefStreamFilter {
     ASCIIHexDecode,
-    _FlateDecode, //this is generally a Zlib compressed Stream.
+    FlateDecode,
     None,
 }
 
@@ -569,7 +598,9 @@ impl Writer {
     }
 
     /// Create stream for Cross reference stream.
-    fn create_xref_steam(xref: &Xref, filter: XRefStreamFilter) -> Result<(Vec<u8>, usize, Object)> {
+    fn create_xref_steam(
+        xref: &Xref, filter: XRefStreamFilter, compression_level: u32,
+    ) -> Result<(Vec<u8>, usize, Object, XRefStreamFilter)> {
         let mut xref_stream = Vec::new();
         let mut xref_index = Vec::new();
 
@@ -578,6 +609,7 @@ impl Writer {
             xref_index.push(Integer(section.starting_id as i64));
             xref_index.push(Integer(section.entries.len() as i64));
             // Add entries to stream. A `starting_id..` range would overflow on reaching `u32::MAX`.
+            // Each entry writes `XREF_ENTRY_WIDTHS` (`[1, 4, 2]`) bytes.
             for (obj_id, entry) in (section.starting_id..=u32::MAX).zip(section.entries) {
                 match entry {
                     XrefEntry::Free => {
@@ -608,15 +640,26 @@ impl Writer {
             }
         }
 
-        if filter == XRefStreamFilter::ASCIIHexDecode {
-            xref_stream = Writer::ascii_hex(&xref_stream);
-        }
+        let applied_filter = match filter {
+            XRefStreamFilter::ASCIIHexDecode => {
+                xref_stream = Writer::ascii_hex(&xref_stream);
+                XRefStreamFilter::ASCIIHexDecode
+            }
+            XRefStreamFilter::FlateDecode => match compress_xref_entries(&xref_stream, compression_level)? {
+                Some(compressed) => {
+                    xref_stream = compressed;
+                    XRefStreamFilter::FlateDecode
+                }
+                None => XRefStreamFilter::None,
+            },
+            XRefStreamFilter::None => XRefStreamFilter::None,
+        };
 
         // `/Length` counts the bytes that are stored, after any encoding, and not the end of
         // line that is written before `endstream`.
         let stream_length = xref_stream.len();
 
-        Ok((xref_stream, stream_length, Array(xref_index)))
+        Ok((xref_stream, stream_length, Array(xref_index), applied_filter))
     }
 
     fn write_indirect_object<W: Write>(
@@ -912,19 +955,45 @@ impl Writer {
     }
 }
 
+/// Deflate the entries of a cross-reference stream after PNG Up prediction (`/Predictor 12`), which
+/// stores each byte as the difference to the byte above it. `None` when that does not save space.
+fn compress_xref_entries(entries: &[u8], compression_level: u32) -> Result<Option<Vec<u8>>> {
+    let entries = entries.as_chunks::<XREF_ROW_WIDTH>().0;
+    let predicted_len = entries.len() * (XREF_ROW_WIDTH + 1);
+    // By default a reader refuses a stream that decompresses to more than the limit.
+    if predicted_len > crate::DEFAULT_MAX_DECOMPRESSED_SIZE {
+        return Ok(None);
+    }
+
+    let mut rows = Vec::with_capacity(predicted_len);
+    let mut above = &[0; XREF_ROW_WIDTH];
+    for entry in entries {
+        rows.push(2);
+        rows.extend(entry.iter().zip(above).map(|(byte, prev)| byte.wrapping_sub(*prev)));
+        above = entry;
+    }
+
+    let compressed = crate::object::zlib_compress(&rows, compression_level).map_err(std::io::Error::other)?;
+    let saves_space = compressed.len() + XREF_FLATE_DICT_OVERHEAD < entries.len() * XREF_ROW_WIDTH;
+    Ok(saves_space.then_some(compressed))
+}
+
 /// Whether `byte` may appear in ASCII output: tab, line feed, carriage return, or a printable
 /// character.
 fn is_ascii_text(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\r' | b' '..=b'~')
 }
 
-/// How the writer lays out what it writes: the [`SaveOptions::ascii`](crate::SaveOptions::ascii)
-/// and [`SaveOptions::pretty`](crate::SaveOptions::pretty) options, and how deeply pretty printing
-/// indents the object being written.
+/// How the writer lays out and compresses what it writes: the
+/// [`SaveOptions::ascii`](crate::SaveOptions::ascii) and
+/// [`SaveOptions::pretty`](crate::SaveOptions::pretty) options, the compression level from
+/// [`ObjectStreamConfig::compression_level`](crate::ObjectStreamConfig::compression_level), and
+/// how deeply pretty printing indents the object being written.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Style {
     ascii: bool,
     pretty: bool,
+    compression_level: u32,
     depth: usize,
 }
 
@@ -933,6 +1002,7 @@ impl Style {
         Self {
             ascii: options.ascii,
             pretty: options.pretty,
+            compression_level: options.object_stream_config.compression_level,
             depth: 0,
         }
     }

@@ -77,7 +77,8 @@ impl SaveOptionsBuilder {
         self
     }
 
-    /// Set compression level (0-9)
+    /// Set compression level (0-9, 0 = no compression). Applies to object streams
+    /// and to the cross-reference stream of a save with options.
     pub fn compression_level(mut self, value: u32) -> Self {
         self.compression_level = value;
         self
