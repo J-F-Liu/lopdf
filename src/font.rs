@@ -111,27 +111,34 @@ impl FontData {
         let ascent = metrics.ascent;
         let descent = metrics.descent;
         let cap_height = metrics.cap_height.unwrap_or(ascent);
+        // The font descriptor is in glyph space, where 1000 units make one unit of text space,
+        // while the font program measures in its own units per em.
+        let scale = match metrics.units_per_em {
+            0 => 1.0,
+            units_per_em => 1000.0 / f64::from(units_per_em),
+        };
+        let to_glyph_space = |value: f32| (f64::from(value) * scale).round() as i64;
         let italic_angle = metrics.italic_angle;
         let flags = 1; // Default flags, can be modified later if needed
 
         // stemV is typically 13% of the font's bbox width.
         // Reference: https://stackoverflow.com/questions/35485179/stemv-value-of-the-truetype-font
         let bbox_width = font_bbox.x_max - font_bbox.x_min;
-        let stem_v = (bbox_width as f64 * 0.13).round() as i64;
+        let stem_v = (f64::from(bbox_width) * scale * 0.13).round() as i64;
 
         Ok(Self {
             font_name,
             flags,
             font_bbox: (
-                font_bbox.x_min as i64,
-                font_bbox.y_min as i64,
-                font_bbox.x_max as i64,
-                font_bbox.y_max as i64,
+                to_glyph_space(font_bbox.x_min),
+                to_glyph_space(font_bbox.y_min),
+                to_glyph_space(font_bbox.x_max),
+                to_glyph_space(font_bbox.y_max),
             ),
             italic_angle: italic_angle.round() as i64,
-            ascent: ascent as i64,
-            descent: descent as i64,
-            cap_height: cap_height as i64,
+            ascent: to_glyph_space(ascent),
+            descent: to_glyph_space(descent),
+            cap_height: to_glyph_space(cap_height),
             stem_v,
             encoding: "WinAnsiEncoding".to_string(), // Default encoding, can be modified later if needed
             first_char: None,
