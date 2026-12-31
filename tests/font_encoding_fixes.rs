@@ -73,3 +73,23 @@ fn legacy_cjk_predefined_font_replace_text_uses_matching_encoding() {
     doc.replace_text(1, "한글", "가나", None).unwrap();
     assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "가나");
 }
+
+#[test]
+fn triangle_glyph_names_point_the_way_they_say() {
+    let mut doc = document_with_font(
+        dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "MSAM10",
+            "Encoding" => dictionary! {
+                "Differences" => vec![65.into(), "triangleleft".into(), "triangleright".into()],
+            },
+        },
+        b"BT /F1 12 Tf <4142> Tj ET",
+    );
+
+    assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "\u{25c1}\u{25b7}");
+    doc.replace_text(1, "\u{25c1}\u{25b7}", "\u{25b7}\u{25c1}", None)
+        .unwrap();
+    assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "\u{25b7}\u{25c1}");
+}
