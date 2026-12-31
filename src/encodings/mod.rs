@@ -200,8 +200,9 @@ impl Encoding<'_> {
     pub fn write_to_bytes(&self, text: &str, out: &mut Vec<u8>) {
         match self {
             Self::OneByteEncoding(map) => write_to_bytes(map, text, out),
-            Self::SimpleEncoding(b"UniGB-UCS2-H") | Self::SimpleEncoding(b"UniGB-UTF16-H") => {
-                encode_utf16_be(text, out)
+            // The string holds character codes, so it takes no byte order mark.
+            Self::SimpleEncoding(name) if UNICODE_PREDEFINED_CMAPS.contains(name) => {
+                out.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
             }
             Self::SimpleEncoding(b"WinAnsiEncoding") => write_to_bytes(&WIN_ANSI_ENCODING, text, out),
             Self::UnicodeMapEncoding(unicode_map) => {
@@ -295,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_predefined_cmaps_decode_as_utf16_be() {
+    fn unicode_predefined_cmaps_use_utf16_be() {
         // Every name in ISO 32000-1 Table 118 that contains "UCS2" or "UTF16".
         let names: [&[u8]; 18] = [
             b"UniGB-UCS2-H",
@@ -320,6 +321,8 @@ mod tests {
         for name in names {
             let decoded = Encoding::SimpleEncoding(name).bytes_to_string(&[0x30, 0x42, 0xAC, 0x00]);
             assert_eq!(decoded.unwrap(), "あ가", "{}", String::from_utf8_lossy(name));
+            let encoded = Encoding::SimpleEncoding(name).string_to_bytes("あ가");
+            assert_eq!(encoded, [0x30, 0x42, 0xAC, 0x00], "{}", String::from_utf8_lossy(name));
         }
     }
 
