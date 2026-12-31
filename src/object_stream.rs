@@ -122,14 +122,23 @@ impl ObjectStream {
             warn!("object stream: the object stream dictionary specifies a wrong number of objects")
         }
 
-        let chunks_filter_map = |chunk: &[_]| {
-            let id = chunk[0]?;
-            let offset = first_offset + chunk[1]? as usize;
+        let mut offset_and_ids = numbers[..len]
+            .chunks(2)
+            .filter_map(|chunk| chunk[0].zip(chunk[1]).map(|(id, offset)| (offset as usize, id)))
+            .collect::<Vec<_>>();
+
+        // Dedup objects by offset
+        offset_and_ids.sort_unstable();
+        offset_and_ids.dedup_by_key(|(offset, _)| *offset);
+
+        let obj_filter_map = |&(offset, id): &(usize, u32)| {
+            let offset = first_offset.saturating_add(offset);
 
             if offset >= content.len() {
                 warn!("out-of-bounds offset in object stream");
                 return None;
             }
+
             // Skip white space and comments before the object, such as the newlines some PDFs
             // emit there and the comment that qpdf writes in QDF files.
             let (rest, ()) = parser::space(&content[offset..]).ok()?;
@@ -141,14 +150,15 @@ impl ObjectStream {
 
             Some(((id, 0), object))
         };
+
         #[cfg(feature = "rayon")]
         let objects = if may_split && (len / 2 >= MIN_PARALLEL_OBJECTS || rayon::current_thread_index().is_some()) {
-            numbers[..len].par_chunks(2).filter_map(chunks_filter_map).collect()
+            offset_and_ids.par_iter().filter_map(obj_filter_map).collect()
         } else {
-            numbers[..len].chunks(2).filter_map(chunks_filter_map).collect()
+            offset_and_ids.iter().filter_map(obj_filter_map).collect()
         };
         #[cfg(not(feature = "rayon"))]
-        let objects = numbers[..len].chunks(2).filter_map(chunks_filter_map).collect();
+        let objects = offset_and_ids.iter().filter_map(obj_filter_map).collect();
 
         // A member that passed the limit failed to parse and was skipped like a malformed one.
         if let Some(counter) = budget
@@ -416,5 +426,95 @@ impl ObjectStreamBuilder {
     /// Get the current compression_level setting
     pub fn get_compression_level(&self) -> u32 {
         self.compression_level
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::{Compression, write::ZlibEncoder};
+
+    use crate::{Document, LoadOptions, Object};
+
+    #[test]
+    fn test_malicious_offset_in_obj_stream() {
+        let mut index_part = String::new();
+        for id in 10..310 {
+            index_part.push_str(&format!("{id} 0 "));
+        }
+        let first = index_part.len();
+
+        let compressed = compressed_data(index_part);
+
+        let mut stm = Vec::new();
+        stm.extend_from_slice(
+            format!(
+                "<< /Type /ObjStm /N 300 /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        stm.extend_from_slice(&compressed);
+        stm.extend_from_slice(b"\nendstream");
+
+        let objs: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R >>".to_vec()),
+            (4, stm),
+        ];
+
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (id, data) in &objs {
+            offsets.push((*id, pdf.len()));
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(data);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_start = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for (_, off) in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n").as_bytes(),
+        );
+
+        let limit = 65_536;
+        let opts = LoadOptions {
+            strict: true,
+            max_decompressed_size: Some(limit),
+            ..Default::default()
+        };
+
+        let doc = Document::load_mem_with_options(&pdf, opts).unwrap();
+        let materialized: usize = (10..310)
+            .filter_map(|id| doc.get_object((id, 0)).ok())
+            .filter_map(|o| match o {
+                Object::String(s, _) => Some(s.len()),
+                _ => None,
+            })
+            .sum();
+        println!(
+            "PDF={}B, limit={}B, materialized={}B ({:.1}x limit)",
+            pdf.len(),
+            limit,
+            materialized,
+            materialized as f64 / limit as f64
+        );
+        assert_eq!(materialized, 30_000);
+    }
+
+    fn compressed_data(index_part: String) -> Vec<u8> {
+        let mut body = index_part.into_bytes();
+        body.push(b'(');
+        body.extend(std::iter::repeat_n(b'A', 30_000));
+        body.push(b')');
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&body).unwrap();
+        enc.finish().unwrap()
     }
 }
