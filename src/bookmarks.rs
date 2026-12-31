@@ -114,7 +114,10 @@ impl Document {
                     child.set("Last", n);
                 }
 
-                child.set("Count", c_count);
+                if c_count > 0 {
+                    child.set("Count", c_count);
+                    count += c_count;
+                }
             }
 
             processed.insert(id, child);
@@ -146,7 +149,9 @@ impl Document {
                 outline.set("Last", n);
             }
 
-            outline.set("Count", Object::Integer(count));
+            if count > 0 {
+                outline.set("Count", Object::Integer(count));
+            }
 
             for (obj_id, obj) in processed.drain() {
                 self.objects.insert(obj_id, obj.into());
@@ -168,4 +173,65 @@ fn next_object_number(maxid: &mut u32) -> u32 {
         .checked_add(1)
         .unwrap_or_else(|| panic!("{}", Error::ObjectIdOverflow));
     *maxid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_outline_counts_all_open_descendants() {
+        let mut doc = Document::with_version("1.7");
+        let page_id = doc.new_object_id();
+
+        let part1 = doc.add_bookmark(Bookmark::new("Part 1".into(), [0.0; 3], 0, page_id), None);
+        let chapter1 = doc.add_bookmark(Bookmark::new("Chapter 1".into(), [0.0; 3], 0, page_id), Some(part1));
+        doc.add_bookmark(
+            Bookmark::new("Section 1.1".into(), [0.0; 3], 0, page_id),
+            Some(chapter1),
+        );
+        doc.add_bookmark(
+            Bookmark::new("Section 1.2".into(), [0.0; 3], 0, page_id),
+            Some(chapter1),
+        );
+        doc.add_bookmark(Bookmark::new("Part 2".into(), [0.0; 3], 0, page_id), None);
+
+        let outline_id = doc.build_outline().unwrap();
+        let outline = doc.get_dictionary(outline_id).unwrap();
+        assert_eq!(outline.get(b"Count").unwrap().as_i64().unwrap(), 5);
+
+        let part1_id = outline.get(b"First").unwrap().as_reference().unwrap();
+        let part1_dict = doc.get_dictionary(part1_id).unwrap();
+        assert_eq!(part1_dict.get(b"Count").unwrap().as_i64().unwrap(), 3);
+
+        let chapter1_id = part1_dict.get(b"First").unwrap().as_reference().unwrap();
+        let chapter1_dict = doc.get_dictionary(chapter1_id).unwrap();
+        assert_eq!(chapter1_dict.get(b"Count").unwrap().as_i64().unwrap(), 2);
+
+        let section1_id = chapter1_dict.get(b"First").unwrap().as_reference().unwrap();
+        assert!(!doc.get_dictionary(section1_id).unwrap().has(b"Count"));
+
+        let part2_id = outline.get(b"Last").unwrap().as_reference().unwrap();
+        assert!(!doc.get_dictionary(part2_id).unwrap().has(b"Count"));
+    }
+
+    #[test]
+    fn build_outline_omits_count_when_children_are_missing() {
+        let mut doc = Document::with_version("1.7");
+        let page_id = doc.new_object_id();
+
+        let mut bookmark = Bookmark::new("Orphan Parent".into(), [0.0; 3], 0, page_id);
+        bookmark.children.push(999);
+        doc.add_bookmark(bookmark, None);
+
+        let outline_id = doc.build_outline().unwrap();
+        let outline = doc.get_dictionary(outline_id).unwrap();
+        assert_eq!(outline.get(b"Count").unwrap().as_i64().unwrap(), 1);
+
+        let item_id = outline.get(b"First").unwrap().as_reference().unwrap();
+        let item = doc.get_dictionary(item_id).unwrap();
+        assert!(!item.has(b"First"));
+        assert!(!item.has(b"Last"));
+        assert!(!item.has(b"Count"));
+    }
 }
