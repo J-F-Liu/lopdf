@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::{Dictionary, Document, Error, Object, ObjectId};
+use crate::{Dictionary, Document, Error, Object, ObjectId, text_string};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
@@ -14,7 +14,7 @@ impl Document {
                 _ => None,
             }
         {
-            dict.set("Producer", Object::string_literal(producer));
+            dict.set("Producer", text_string(producer));
         }
     }
 

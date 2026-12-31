@@ -255,3 +255,20 @@ fn test_metadata_extraction_preserves_custom_info_entries() {
     assert!(!metadata.custom.contains_key(&b"Title"[..]));
     assert!(!metadata.custom.contains_key(&b"Producer"[..]));
 }
+
+/// A string outside ASCII used to be written as UTF-8 without a byte order mark, which PDF
+/// readers take for PDFDocEncoding.
+#[test]
+fn test_change_producer_outside_ascii() {
+    for producer in ["Test Suite", "Schöne Dokumente", "文書作成"] {
+        let (mut doc, _) = document_with_info(lopdf::dictionary! {
+            "Producer" => lopdf::Object::string_literal("Old producer")
+        });
+        doc.change_producer(producer);
+        let mut buffer = Vec::new();
+        doc.save_to(&mut buffer).unwrap();
+
+        let metadata = Document::load_metadata_mem(&buffer).unwrap();
+        assert_eq!(metadata.producer.as_deref(), Some(producer));
+    }
+}
