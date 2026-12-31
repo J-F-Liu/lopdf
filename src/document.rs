@@ -972,15 +972,18 @@ impl Document {
                 let xvalue = self.get_object(id)?;
                 let xvalue = xvalue.as_stream()?;
                 let dict = &xvalue.dict;
-                if dict.get(b"Subtype")?.as_name()? != b"Image" {
+                if dict.get_deref(b"Subtype", self)?.as_name()? != b"Image" {
                     continue;
                 }
-                let width = dict.get(b"Width")?.as_i64()?;
-                let height = dict.get(b"Height")?.as_i64()?;
-                let color_space = match dict.get(b"ColorSpace") {
+                let width = dict.get_deref(b"Width", self)?.as_i64()?;
+                let height = dict.get_deref(b"Height", self)?.as_i64()?;
+                let color_space = match dict.get_deref(b"ColorSpace", self) {
                     Ok(cs) => match cs {
                         Object::Array(array) => match array.first() {
-                            Some(first) => Some(String::from_utf8_lossy(first.as_name()?).to_string()),
+                            Some(first) => {
+                                let (_, family) = self.dereference(first)?;
+                                Some(String::from_utf8_lossy(family.as_name()?).to_string())
+                            }
                             None => None,
                         },
                         Object::Name(name) => Some(String::from_utf8_lossy(name).to_string()),
@@ -988,16 +991,17 @@ impl Document {
                     },
                     Err(_) => None,
                 };
-                let bits_per_component = match dict.get(b"BitsPerComponent") {
+                let bits_per_component = match dict.get_deref(b"BitsPerComponent", self) {
                     Ok(bpc) => Some(bpc.as_i64()?),
                     Err(_) => None,
                 };
                 let mut filters = vec![];
-                if let Ok(filter) = dict.get(b"Filter") {
+                if let Ok(filter) = dict.get_deref(b"Filter", self) {
                     match filter {
                         Object::Array(array) => {
                             for obj in array.iter() {
-                                let name = obj.as_name()?;
+                                let (_, name) = self.dereference(obj)?;
+                                let name = name.as_name()?;
                                 filters.push(String::from_utf8_lossy(name).to_string());
                             }
                         }

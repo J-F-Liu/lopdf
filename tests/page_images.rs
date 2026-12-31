@@ -114,3 +114,42 @@ fn page_images_with_parent_cycle() {
         Err(Error::ReferenceCycle(_))
     ));
 }
+
+/// Any entry of an image dictionary can be a reference. `/ColorSpace` often is one, because the
+/// images of a document share an ICC profile or a palette.
+#[test]
+fn page_images_with_indirect_entries() {
+    let mut tree = page_tree();
+    tree.doc.get_dictionary_mut(tree.page_id).unwrap().set(
+        "Resources",
+        dictionary! { "XObject" => dictionary! { "Im1" => tree.image_id } },
+    );
+
+    let profile_id = tree.doc.add_object(Stream::new(dictionary! { "N" => 3 }, vec![]));
+    let color_space_id = tree.doc.add_object(vec!["ICCBased".into(), profile_id.into()]);
+    let subtype_id = tree.doc.add_object("Image");
+    let width_id = tree.doc.add_object(20);
+    let height_id = tree.doc.add_object(10);
+    let bits_id = tree.doc.add_object(8);
+    let jpeg_id = tree.doc.add_object("DCTDecode");
+    let filter_id = tree.doc.add_object(vec!["FlateDecode".into(), jpeg_id.into()]);
+
+    let image = tree.doc.get_object_mut(tree.image_id).unwrap().as_stream_mut().unwrap();
+    image.dict.set("ColorSpace", color_space_id);
+    let images = tree.doc.get_page_images(tree.page_id).unwrap();
+    assert_eq!(images[0].color_space.as_deref(), Some("ICCBased"));
+
+    let image = tree.doc.get_object_mut(tree.image_id).unwrap().as_stream_mut().unwrap();
+    image.dict.set("Subtype", subtype_id);
+    image.dict.set("Width", width_id);
+    image.dict.set("Height", height_id);
+    image.dict.set("BitsPerComponent", bits_id);
+    image.dict.set("Filter", filter_id);
+    let images = tree.doc.get_page_images(tree.page_id).unwrap();
+    assert_eq!((images[0].width, images[0].height), (20, 10));
+    assert_eq!(images[0].bits_per_component, Some(8));
+    assert_eq!(
+        images[0].filters,
+        Some(vec!["FlateDecode".to_string(), "DCTDecode".to_string()])
+    );
+}
