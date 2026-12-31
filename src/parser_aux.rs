@@ -2209,6 +2209,39 @@ mod tests {
         }
     }
 
+    /// Without a ToUnicode CMap, the codes of a predefined Unicode CMap are the UTF-16BE code
+    /// units of the text, with no byte order mark.
+    #[test]
+    fn replace_text_writes_utf16_codes_for_predefined_unicode_cmap() {
+        use crate::Object;
+
+        for name in ["UniGB-UCS2-H", "UniJIS-UTF16-H"] {
+            let document = || {
+                let mut doc = doc_with_type0_font(&|_| Object::Name(name.into()));
+                let is_font = |object: &&mut Object| object.as_dict().is_ok_and(|dict| dict.has_type(b"Font"));
+                let font = doc.objects.values_mut().find(is_font).unwrap();
+                font.as_dict_mut().unwrap().remove(b"ToUnicode");
+                let page_id = doc.page_iter().next().unwrap();
+                let content = crate::content::Content {
+                    operations: vec![
+                        op("Tf", vec!["F1".into(), 12.into()]),
+                        op("Tj", vec![Object::string_literal(vec![0x65, 0xE5, 0x67, 0x2C])]),
+                    ],
+                };
+                doc.change_page_content(page_id, content.encode().unwrap()).unwrap();
+                doc
+            };
+
+            let mut doc = document();
+            doc.replace_text(1, "日本", "中国", None).unwrap();
+            assert_eq!(shown_bytes(&doc), [0x4E, 0x2D, 0x56, 0xFD], "{name}");
+
+            let mut doc = document();
+            assert_eq!(doc.replace_partial_text(1, "本", "中", None).unwrap(), 1);
+            assert_eq!(shown_bytes(&doc), [0x65, 0xE5, 0x4E, 0x2D], "{name}");
+        }
+    }
+
     #[test]
     fn replace_text_writes_tounicode_codes_for_type0_font_with_embedded_cmap() {
         use crate::{Object, Stream};
