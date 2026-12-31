@@ -318,33 +318,19 @@ impl Document {
     }
 
     pub fn change_page_content(&mut self, page_id: ObjectId, content: Vec<u8>) -> Result<()> {
-        let contents = match self.get_dictionary(page_id)?.get(b"Contents") {
-            // `/Contents` is optional: a page without it is empty (ISO 32000-1, table 30).
-            Err(_) | Ok(Object::Null) => return self.add_page_contents(page_id, content),
-            Ok(contents) => contents,
-        };
-        let contents = match contents {
-            Object::Reference(id) => match self.get_object(*id) {
-                Ok(array @ Object::Array(_)) => array,
-                _ => contents,
-            },
-            _ => contents,
-        };
-        match contents {
-            Object::Reference(id) => self.change_content_stream(*id, content),
-            Object::Array(arr) => {
-                if arr.len() == 1 {
-                    if let Ok(id) = arr[0].as_reference() {
-                        self.change_content_stream(id, content)
-                    }
-                } else {
-                    let new_stream = self.add_object(super::Stream::new(dictionary! {}, content));
-                    if let Ok(Object::Dictionary(dict)) = self.get_object_mut(page_id) {
-                        dict.set("Contents", new_stream);
-                    }
-                }
+        self.get_dictionary(page_id)?;
+        match self.get_page_contents(page_id)[..] {
+            // Other pages can show the same stream, and they have to keep their content.
+            [id] if !self
+                .page_iter()
+                .any(|page| page != page_id && self.get_page_contents(page).contains(&id)) =>
+            {
+                self.change_content_stream(id, content);
             }
-            _ => {}
+            _ => {
+                let new_stream = self.add_object(super::Stream::new(dictionary! {}, content));
+                self.get_dictionary_mut(page_id)?.set("Contents", new_stream);
+            }
         }
         Ok(())
     }
