@@ -775,15 +775,26 @@ fn operator(input: ParserInput) -> NomResult<String> {
     .parse(input)
 }
 
+/// A sign or decimal point with no digit, as in `. .59 .84 rg`. pdf.js reads it as zero.
+fn lone_sign_or_point(input: ParserInput) -> NomResult<ParserInput> {
+    verify(take_while1(|c: u8| b"+-.".contains(&c)), |found: &ParserInput| {
+        found.len() == 1
+    })
+    .parse(input)
+}
+
 fn operand(input: ParserInput) -> NomResult<Object> {
     // The first byte selects the parsers to try, as in `_direct_objects`, but a content stream
     // has no references.
     let (input, object) = match input.first() {
         Some(b'n') => null(input),
         Some(b't' | b'f') => boolean(input),
-        Some(b'0'..=b'9' | b'+' | b'-' | b'.') => {
-            alt((map(real, Object::Real), map(integer, Object::Integer))).parse(input)
-        }
+        Some(b'0'..=b'9' | b'+' | b'-' | b'.') => alt((
+            map(real, Object::Real),
+            map(integer, Object::Integer),
+            map(lone_sign_or_point, |_| Object::Integer(0)),
+        ))
+        .parse(input),
         Some(b'/') => map(name, Object::Name).parse(input),
         Some(b'(') => map(literal_string, Object::string_literal).parse(input),
         Some(b'<') => alt((hexadecimal_string, map(dictionary, Object::Dictionary))).parse(input),
@@ -1436,6 +1447,16 @@ startxref
         assert_eq!(operators, ["q", "cm", "Q"]);
         assert_eq!(content.operations[1].operands.len(), 6);
         assert_eq!(content.operations[1].operands[1], Object::Real(0.004142502));
+    }
+
+    #[test]
+    fn content_reads_a_lone_sign_or_point_as_zero() {
+        let content = content_strict(b". .59 .84 rg\n- + Td\n-.5 +1 Td").unwrap();
+        let operators: Vec<_> = content.operations.iter().map(|op| op.operator.as_str()).collect();
+        assert_eq!(operators, ["rg", "Td", "Td"]);
+        assert_eq!(content.operations[0].operands[0], Object::Integer(0));
+        assert_eq!(content.operations[1].operands, [Object::Integer(0), Object::Integer(0)]);
+        assert_eq!(content.operations[2].operands, [Object::Real(-0.5), Object::Integer(1)]);
     }
 
     #[test]
