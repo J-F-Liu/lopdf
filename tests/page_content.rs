@@ -242,3 +242,54 @@ fn change_page_content_of_a_page_without_contents() {
     // An ID that is not a page is still an error.
     assert!(doc.change_page_content((99, 0), vec![]).is_err());
 }
+
+#[test]
+fn replace_text_keeps_other_pages_that_show_the_same_stream() {
+    let text = |text: &str| Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Tj", vec![Object::string_literal(text)]),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    // One stream for all pages, as when a page is copied to fill in a form for each person.
+    for in_array in [false, true] {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, text("NAME").encode().unwrap()));
+        let contents = if in_array {
+            vec![content_id.into()].into()
+        } else {
+            content_id.into()
+        };
+        let page = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => Object::clone(&contents),
+        };
+        let kids: Vec<Object> = (0..3).map(|_| doc.add_object(page.clone()).into()).collect();
+        doc.set_object(
+            pages_id,
+            dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 3 },
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+
+        doc.replace_text(1, "NAME", "Anna", None).unwrap();
+        doc.replace_text(2, "NAME", "Ben", None).unwrap();
+
+        let texts = [1, 2, 3].map(|page| doc.extract_text(&[page]).unwrap());
+        assert_eq!(texts.each_ref().map(|text| text.trim()), ["Anna", "Ben", "NAME"]);
+
+        // The last page is the only one left with the stream, so that is changed in place.
+        let objects = doc.objects.len();
+        doc.replace_text(3, "NAME", "Cleo", None).unwrap();
+        assert_eq!(doc.extract_text(&[3]).unwrap().trim(), "Cleo");
+        assert_eq!(doc.objects.len(), objects);
+    }
+}
