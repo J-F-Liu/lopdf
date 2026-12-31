@@ -181,14 +181,18 @@ pub(crate) fn name(input: ParserInput) -> NomResult<Vec<u8>> {
             .unwrap_or(input.len());
         bytes.extend_from_slice(&input[..run]);
         input = &input[run..];
-        // `#` and two hexadecimal digits stand for one byte; any other `#` ends the name.
+        // `#` and two hexadecimal digits stand for one byte. Any other `#` is an ordinary
+        // character, as it always was before PDF 1.2 and as qpdf and pdf.js read it.
         match input.split_first() {
             Some((b'#', escape)) => match hex_char(escape) {
                 Ok((rest, byte)) => {
                     bytes.push(byte);
                     input = rest;
                 }
-                Err(_) => return Ok((input, bytes)),
+                Err(_) => {
+                    bytes.push(b'#');
+                    input = escape;
+                }
             },
             _ => return Ok((input, bytes)),
         }
@@ -1446,7 +1450,7 @@ startxref
     }
 
     #[test]
-    fn parse_name_ends_at_delimiters_and_invalid_escapes() {
+    fn parse_name_ends_at_delimiters_and_keeps_invalid_escapes() {
         for (input, expected, rest) in [
             (&b"/Type/Page"[..], &b"Type"[..], &b"/Page"[..]),
             (b"/A B", b"A", b" B"),
@@ -1454,11 +1458,12 @@ startxref
             (b"/A#42C", b"ABC", b""),
             (b"/#41#4a#4A", b"AJJ", b""),
             (b"/a#20b#00", b"a b\0", b""),
-            // A `#` without two hexadecimal digits ends the name.
-            (b"/A#4", b"A", b"#4"),
-            (b"/A#4G", b"A", b"#4G"),
-            (b"/A#", b"A", b"#"),
-            (b"/A# 1", b"A", b"# 1"),
+            // A `#` without two hexadecimal digits is part of the name.
+            (b"/A#4", b"A#4", b""),
+            (b"/A#4G", b"A#4G", b""),
+            (b"/A#", b"A#", b""),
+            (b"/A# 1", b"A#", b" 1"),
+            (b"/A##42", b"A#B", b""),
             (b"/", b"", b""),
             (b"/\xe5\x90\x8d ", b"\xe5\x90\x8d", b" "),
         ] {
