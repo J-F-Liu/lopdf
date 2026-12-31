@@ -213,10 +213,12 @@ impl Document {
         // Group the objects that go into object streams, borrowed: a stream is serialized from the
         // objects where they are, so saving does not hold a second copy of them.
         // The builder of `SaveOptions` reads 0 as the default; so does a config filled in by hand.
+        // A compressed cross-reference entry stores its zero-based index as a u16.
         let max_objects = match options.object_stream_config.max_objects_per_stream {
             0 => crate::ObjectStreamConfig::default().max_objects_per_stream,
             max_objects => max_objects,
-        };
+        }
+        .min(usize::from(u16::MAX) + 1);
         let mut object_streams: Vec<Vec<(ObjectId, &Object)>> = Vec::new();
         let mut objects_to_write_directly = Vec::new();
 
@@ -265,7 +267,7 @@ impl Document {
                     obj_id.0,
                     XrefEntry::Compressed {
                         container: stream_id,
-                        index: index_in_stream as u16,
+                        index: u16::try_from(index_in_stream).expect("object stream index fits in u16"),
                     },
                 );
             }
