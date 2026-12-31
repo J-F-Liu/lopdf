@@ -1916,6 +1916,29 @@ mod tests {
         assert_eq!(doc.extract_text(&[1]).unwrap().trim(), "Hi caf\u{e9}");
     }
 
+    /// A `/Differences` name with a suffix, such as `one.oldstyle`, is a variant of the character
+    /// before the period. Text is written back with the plain glyph if the array has both.
+    #[test]
+    fn differences_read_variant_glyph_names_and_write_plain_ones() {
+        use crate::Document;
+
+        let font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "Encoding" => dictionary! {
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => vec![
+                    1.into(), "a.sc".into(), "one".into(), "one.oldstyle".into(), "u20AC".into(),
+                ],
+            },
+        };
+        let doc = Document::new();
+        let encoding = font.get_font_encoding(&doc).unwrap();
+
+        assert_eq!(encoding.bytes_to_string(b"\x01\x02\x03\x04").unwrap(), "a11\u{20ac}");
+        assert_eq!(encoding.string_to_bytes("a1"), b"\x01\x02");
+    }
+
     /// A font dictionary without `/Type` (as some form producers write them) is still read
     /// as a font, while a dictionary that names another type is not.
     #[test]

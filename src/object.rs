@@ -647,7 +647,13 @@ impl Dictionary {
                     // the base encoding. The other codes keep theirs.
                     if let Some(glyph) = Glyph::from_name(name) {
                         map.insert(current_code, glyph);
-                        inverse.insert(glyph, current_code);
+                        // Text is written with the plain glyph if the array has both `one` and
+                        // `one.oldstyle`.
+                        if Glyph::variant_base_name(name).is_some() {
+                            inverse.entry(glyph).or_insert(current_code);
+                        } else {
+                            inverse.insert(glyph, current_code);
+                        }
                     }
                     current_code = current_code.wrapping_add(1);
                 }
