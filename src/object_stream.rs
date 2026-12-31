@@ -134,12 +134,10 @@ impl ObjectStream {
 
         let obj_filter_map = |&(offset, id): &(usize, u32)| {
             let offset = first_offset.saturating_add(offset);
-
             if offset >= content.len() {
                 warn!("out-of-bounds offset in object stream");
                 return None;
             }
-
             // Skip white space and comments before the object, such as the newlines some PDFs
             // emit there and the comment that qpdf writes in QDF files.
             let (rest, ()) = parser::space(&content[offset..]).ok()?;
@@ -438,6 +436,7 @@ mod tests {
 
     use crate::{Document, LoadOptions, Object};
 
+    // Verify: https://github.com/J-F-Liu/lopdf/security/advisories/GHSA-9m8p-vcxv-fcwq
     #[test]
     fn test_malicious_offset_in_obj_stream() {
         let mut index_part = String::new();
@@ -446,7 +445,13 @@ mod tests {
         }
         let first = index_part.len();
 
-        let compressed = compressed_data(index_part);
+        let mut body = index_part.into_bytes();
+        body.push(b'(');
+        body.extend(std::iter::repeat_n(b'A', 30_000));
+        body.push(b')');
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&body).unwrap();
+        let compressed = enc.finish().unwrap();
 
         let mut stm = Vec::new();
         stm.extend_from_slice(
@@ -506,16 +511,5 @@ mod tests {
             materialized as f64 / limit as f64
         );
         assert_eq!(materialized, 30_000);
-    }
-
-    fn compressed_data(index_part: String) -> Vec<u8> {
-        let mut body = index_part.into_bytes();
-        body.push(b'(');
-        body.extend(std::iter::repeat_n(b'A', 30_000));
-        body.push(b')');
-
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(&body).unwrap();
-        enc.finish().unwrap()
     }
 }
