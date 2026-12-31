@@ -715,7 +715,8 @@ impl EncryptionState {
         self.permission_encrypted.as_ref()
     }
 
-    /// Object id of the original `/Encrypt` dictionary, when known. This is
+    /// Object id of the original `/Encrypt` dictionary, when known; `None` if the
+    /// dictionary was written directly in the trailer. This is
     /// recorded during `Document::decrypt_raw`; the dictionary bytes themselves
     /// are left intact in the previous revision so that an incremental save can
     /// point back at them via `/Encrypt N G R` without re-emitting the dictionary.
