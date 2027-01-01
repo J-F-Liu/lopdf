@@ -1024,6 +1024,8 @@ impl Stream {
                 b"ASCII85Decode" | b"A85" => Self::decode_ascii85_layer(input, limit),
                 b"ASCIIHexDecode" | b"AHx" => Self::decode_ascii_hex_layer(input, limit),
                 b"RunLengthDecode" | b"RL" => Self::decode_run_length_layer(input, limit),
+                // Decrypting the document applies this filter but leaves its name in place.
+                b"Crypt" => Ok(input.to_vec()),
                 _ => return Err(Error::Unimplemented("decompression algorithms")),
             };
             // Some filters emit a final partial group/run without a following limit check.

@@ -230,3 +230,37 @@ fn crypt_filter_stream_honors_omitted_and_array_decode_parms() {
     decrypt_object(&state, (10, 0), &mut alt_obj).unwrap();
     assert_eq!(alt_obj.as_stream().unwrap().content, b"plain stream");
 }
+
+#[test]
+fn a_decrypted_stream_with_a_crypt_filter_can_be_decoded() {
+    for (version, name) in [(4, "Identity"), (4, "StdCF"), (5, "Identity"), (5, "StdCF")] {
+        let mut doc = document();
+        let state = state(&doc, version, b"StdCF");
+
+        let content = b"plain stream ".repeat(20);
+        let mut flate = Stream::new(dictionary! {}, content.clone());
+        flate.compress().unwrap();
+        assert!(flate.is_compressed());
+        flate.dict.set("Filter", vec!["Crypt".into(), "FlateDecode".into()]);
+        flate
+            .dict
+            .set("DecodeParms", vec![dictionary! { "Name" => name }.into(), Object::Null]);
+        let flate = doc.add_object(flate);
+        let alone = doc.add_object(Stream::new(
+            dictionary! { "Filter" => "Crypt", "DecodeParms" => dictionary! { "Name" => name } },
+            content.clone(),
+        ));
+
+        doc.encrypt(&state).unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        // The empty user password decrypts the document as it is loaded.
+        let loaded = Document::load_mem(&bytes).unwrap();
+
+        for id in [flate, alone] {
+            let stream = loaded.get_object(id).unwrap().as_stream().unwrap();
+            assert_eq!(stream.decompressed_content().unwrap(), content);
+            assert!(stream.decompressed_content_with_limit(content.len() - 1).is_err());
+        }
+    }
+}
