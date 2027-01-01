@@ -158,7 +158,8 @@ impl Document {
     }
 
     fn extract_text_chunks_inner(&self, page_numbers: &[u32], limit: Option<usize>) -> Vec<Result<String>> {
-        let pages: BTreeMap<u32, (u32, u16)> = self.get_pages();
+        let last_page = page_numbers.iter().max().map_or(0, |page_number| *page_number as usize);
+        let pages: Vec<ObjectId> = self.page_iter().take(last_page).collect();
         page_numbers
             .iter()
             .flat_map(|page_number| {
@@ -172,11 +173,14 @@ impl Document {
     }
 
     fn extract_text_chunks_from_page(
-        &self, pages: &BTreeMap<u32, (u32, u16)>, page_number: u32, limit: Option<usize>,
+        &self, pages: &[ObjectId], page_number: u32, limit: Option<usize>,
     ) -> Result<Vec<Result<String>>> {
         let mut collected_chunks_and_errs: Vec<std::result::Result<String, Error>> = Vec::new();
 
-        let page_id = *pages.get(&page_number).ok_or(Error::PageNumberNotFound(page_number))?;
+        let page_id = (page_number as usize)
+            .checked_sub(1)
+            .and_then(|index| pages.get(index).copied())
+            .ok_or(Error::PageNumberNotFound(page_number))?;
         let fonts = self.get_page_fonts(page_id)?;
         let encodings: BTreeMap<Vec<u8>, Encoding> = fonts
             .into_iter()
