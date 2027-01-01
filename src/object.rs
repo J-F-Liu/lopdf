@@ -475,7 +475,7 @@ impl Dictionary {
                 return self.get_base_encoding(object, doc, limit);
             }
 
-            Ok(Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING))
+            Ok(Encoding::OneByteEncoding(self.implicit_encoding(doc)))
         })();
 
         match result {
@@ -510,9 +510,33 @@ impl Dictionary {
             )
     }
 
+    /// The built-in encoding of a simple font named as the standard font Symbol or ZapfDingbats
+    /// (ISO 32000-1, Annex D.5 and D.6).
+    fn symbol_encoding(&self, doc: &Document) -> Option<&'static encodings::CodedCharacterSet> {
+        if !self.is_simple_font(doc) {
+            return None;
+        }
+        let name = self.get_deref(b"BaseFont", doc).and_then(Object::as_name).ok()?;
+        // The name can have a subset tag before it and a style after it: `ABCDEF+SymbolMT,Bold`.
+        let name = match name.iter().position(|&b| b == b'+') {
+            Some(6) => &name[7..],
+            _ => name,
+        };
+        match name.split(|&b| b == b',' || b == b'-').next()? {
+            b"Symbol" | b"SymbolMT" => Some(&encodings::SYMBOL_ENCODING),
+            b"ZapfDingbats" => Some(&encodings::ZAPF_DINGBATS_ENCODING),
+            _ => None,
+        }
+    }
+
+    /// The encoding of a simple font whose dictionary names none.
+    fn implicit_encoding(&self, doc: &Document) -> &'static encodings::CodedCharacterSet {
+        self.symbol_encoding(doc).unwrap_or(&encodings::STANDARD_ENCODING)
+    }
+
     /// The encoding of a simple font that has a ToUnicode CMap. 9.10.2 orders the methods
-    /// per code, so a code the CMap leaves out is mapped through /Encoding, or through
-    /// StandardEncoding when /Encoding cannot be read (as before). A code that /Encoding
+    /// per code, so a code the CMap leaves out is mapped through /Encoding, or through the
+    /// implicit encoding when /Encoding cannot be read (as before). A code that /Encoding
     /// has no character for maps to nothing, as before.
     fn get_simple_font_unicode_encoding<'a>(
         &'a self, cmap: &ToUnicodeCMap, doc: &'a Document, limit: Option<usize>,
@@ -521,14 +545,14 @@ impl Dictionary {
             Ok(object) => match self.get_base_encoding(object, doc, limit) {
                 Ok(encoding) => Some(encoding),
                 Err(err @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(err),
-                Err(_) => Some(Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING)),
+                Err(_) => Some(Encoding::OneByteEncoding(self.implicit_encoding(doc))),
             },
             Err(_) => None,
         };
         let cmap = cmap.for_simple_font(|code| match &fallback {
             Some(encoding) => Some(encoding.bytes_to_string(&[code]).ok()?.encode_utf16().collect()),
             // Read the code as in a font that has neither entry.
-            None => encodings::STANDARD_ENCODING[code as usize].map(|glyph| vec![glyph.utf16_code_unit()]),
+            None => self.implicit_encoding(doc)[code as usize].map(|glyph| vec![glyph.utf16_code_unit()]),
         });
         Ok(Encoding::UnicodeMapEncoding(cmap))
     }
@@ -581,7 +605,7 @@ impl Dictionary {
 
                     let base = match base {
                         Some(base) => base,
-                        None => Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING),
+                        None => Encoding::OneByteEncoding(self.implicit_encoding(doc)),
                     };
 
                     let differences = match dict.get_deref(b"Differences", doc) {
@@ -600,6 +624,11 @@ impl Dictionary {
     }
 
     fn base_encoding<'a>(&'a self, doc: &'a Document, name: &'a [u8], limit: Option<usize>) -> Result<Encoding<'a>> {
+        // The standard symbol fonts have none of the letters that the encodings below name, so such
+        // a name does not apply to them.
+        if let Some(encoding) = self.symbol_encoding(doc) {
+            return Ok(Encoding::OneByteEncoding(encoding));
+        }
         match name {
             b"StandardEncoding" => Ok(Encoding::OneByteEncoding(&encodings::STANDARD_ENCODING)),
             b"MacRomanEncoding" => Ok(Encoding::OneByteEncoding(&encodings::MAC_ROMAN_ENCODING)),

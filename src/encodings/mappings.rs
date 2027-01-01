@@ -1298,7 +1298,7 @@ pub const EXPERT_ENCODING: CodedCharacterSet = [
     Some(Glyph::Ydieresissmall),
 ];
 
-#[allow(dead_code)]
+/// The built-in encoding of the standard font Symbol (ISO 32000-1, Annex D.5).
 pub const SYMBOL_ENCODING: CodedCharacterSet = [
     None,
     None,
@@ -1460,7 +1460,7 @@ pub const SYMBOL_ENCODING: CodedCharacterSet = [
     None,
     None,
     None,
-    None,
+    Some(Glyph::Euro),
     Some(Glyph::Upsilon1),
     Some(Glyph::minute),
     Some(Glyph::lessequal),
@@ -1557,6 +1557,46 @@ pub const SYMBOL_ENCODING: CodedCharacterSet = [
     Some(Glyph::bracerightbt),
     None,
 ];
+
+/// The built-in encoding of the standard font ZapfDingbats (ISO 32000-1, Annex D.6). The Dingbats
+/// block of Unicode has the characters in the order of their codes, without the ones that were
+/// already in another block.
+pub const ZAPF_DINGBATS_ENCODING: CodedCharacterSet = {
+    let mut encoding = [None; 256];
+    let mut code: u16 = 0x20;
+    while code < 0xFF {
+        let character = match code {
+            0x20 => 0x0020,
+            0x25 => 0x260E,
+            0x2A => 0x261B,
+            0x2B => 0x261E,
+            0x48 => 0x2605,
+            0x6C => 0x25CF,
+            0x6E => 0x25A0,
+            0x73 => 0x25B2,
+            0x74 => 0x25BC,
+            0x75 => 0x25C6,
+            0x77 => 0x25D7,
+            0x21..=0x7E => code + 0x26E0,
+            0x80..=0x8D => code + 0x26E8,
+            0xA8 => 0x2663,
+            0xA9 => 0x2666,
+            0xAA => 0x2665,
+            0xAB => 0x2660,
+            0xAC..=0xB5 => code + 0x23B4,
+            0xD5 => 0x2192,
+            0xD6 => 0x2194,
+            0xD7 => 0x2195,
+            0xA1..=0xEF | 0xF1..=0xFE => code + 0x26C0,
+            _ => 0,
+        };
+        if character != 0 {
+            encoding[code as usize] = Some(Glyph::from_utf16_code_unit(character));
+        }
+        code += 1;
+    }
+    encoding
+};
 
 /// PDFDocEncoding
 #[allow(dead_code)]
