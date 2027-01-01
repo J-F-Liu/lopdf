@@ -59,7 +59,7 @@ pub(crate) fn comment(input: ParserInput) -> NomResult<()> {
 }
 
 #[inline]
-fn is_whitespace(c: u8) -> bool {
+pub(crate) fn is_whitespace(c: u8) -> bool {
     b" \t\n\r\0\x0C".contains(&c)
 }
 
