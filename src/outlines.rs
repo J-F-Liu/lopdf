@@ -46,9 +46,13 @@ impl Document {
             return Err(Error::RecursionLimit);
         }
         if outlines.is_none() {
-            outlines = Some(Vec::new());
             let catalog = self.catalog()?;
-            let mut dict_node = self.get_dict_in_dict(catalog, b"Outlines")?;
+            let mut dict_node = match self.get_dict_in_dict(catalog, b"Outlines") {
+                Ok(dict_node) => dict_node,
+                Err(Error::DictKey(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            outlines = Some(Vec::new());
             let first = self.get_dict_in_dict(dict_node, b"First");
             if let Ok(first) = first {
                 dict_node = first;
