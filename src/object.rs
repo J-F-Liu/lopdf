@@ -1161,14 +1161,15 @@ impl Stream {
                     continue;
                 }
 
-                if ch.is_ascii_whitespace() {
+                // NUL is PDF white space (ISO 32000-1, Table 1) but not ASCII whitespace.
+                if ch == 0 || ch.is_ascii_whitespace() {
                     continue;
                 }
 
                 if ch == b'~' {
                     // The end-of-data marker is `~>`, with whitespace allowed
                     // between its two characters as in inline images.
-                    while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    while chars.peek().is_some_and(|c| **c == 0 || c.is_ascii_whitespace()) {
                         chars.next();
                     }
                     if chars.next() != Some(&b'>') {
@@ -1226,7 +1227,7 @@ impl Stream {
     }
 
     /// ASCIIHexDecode (PDF 32000-1:2008, 7.4.2): each byte is two hexadecimal
-    /// digits, ASCII whitespace is ignored, and `>` ends the data. A final odd
+    /// digits, PDF white space (including NUL) is ignored, and `>` ends the data. A final odd
     /// digit is treated as if followed by `0`; any other non-hex byte is an error.
     fn decode_ascii_hex_layer(input: &[u8], limit: Option<usize>) -> FilterResult {
         decode_layer(0, |output| {
@@ -1236,7 +1237,8 @@ impl Stream {
                 if ch == b'>' {
                     break;
                 }
-                if ch.is_ascii_whitespace() {
+                // NUL is PDF white space (ISO 32000-1, Table 1) but not ASCII whitespace.
+                if ch == 0 || ch.is_ascii_whitespace() {
                     continue;
                 }
                 let nibble = (ch as char)
@@ -1585,6 +1587,13 @@ mod test {
         // or separates its two characters.
         assert_eq!(Stream::decode_ascii85(b"88/~> \n", None).unwrap(), vec![72, 105]);
         assert_eq!(Stream::decode_ascii85(b"88/~ >", None).unwrap(), vec![72, 105]);
+        // NUL is PDF white space (ISO 32000-1, Table 1), so it is skipped
+        // like the other white-space bytes, including inside the EOD marker.
+        assert_eq!(
+            Stream::decode_ascii85(b"87cUR\x00D]i,\"Ebo7~>", None).unwrap(),
+            b"Hello World"
+        );
+        assert_eq!(Stream::decode_ascii85(b"88/~\x00>", None).unwrap(), vec![72, 105]);
     }
 
     #[test]
@@ -1878,6 +1887,8 @@ mod test {
         // data, and a trailing odd digit is padded with 0.
         let cases: &[(&[u8], &[u8])] = &[
             (b"48 65 6C\n6C6F>", b"Hello"),
+            // NUL is PDF white space (ISO 32000-1, Table 1).
+            (b"48\x0065>", b"He"),
             (b"901FA3>", &[0x90, 0x1F, 0xA3]),
             (b"4A5>", &[0x4A, 0x50]),
             (b"4>", &[0x40]),
