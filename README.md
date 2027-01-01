@@ -761,7 +761,7 @@ All other objects, including structural objects (Catalog, Pages, Page) and trail
 
 ### Cross-reference Streams
 
-When using `save_modern()` or enabling `use_xref_streams(true)`, lopdf creates binary cross-reference streams instead of traditional ASCII cross-reference tables. This provides additional space savings and is part of the PDF 1.5+ specification.
+When using `save_modern()` or enabling `use_xref_streams(true)` or `use_object_streams(true)`, lopdf creates binary cross-reference streams instead of traditional ASCII cross-reference tables. This provides additional space savings and is part of the PDF 1.5+ specification.
 
 ### SaveOptions Reference
 

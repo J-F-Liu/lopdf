@@ -3,7 +3,9 @@ use crate::ObjectStreamConfig;
 /// Options for saving PDF documents
 #[derive(Debug, Clone, Default)]
 pub struct SaveOptions {
-    /// Enable object streams for compressing non-stream objects
+    /// Enable object streams for compressing non-stream objects. Only a cross-reference stream
+    /// can list the objects in them, so a file with object streams has one, even when
+    /// [`Self::use_xref_streams`] is `false`.
     pub use_object_streams: bool,
 
     /// Enable cross-reference streams instead of traditional xref tables

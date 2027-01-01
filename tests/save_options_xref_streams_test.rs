@@ -1,10 +1,11 @@
-//! `SaveOptions::use_xref_streams` alone. The two features are independent in the PDF
-//! specification, so one must not require the other.
+//! `SaveOptions::use_xref_streams` and `SaveOptions::use_object_streams`, alone and together. In
+//! the PDF specification a cross-reference stream does not need object streams, but the objects in
+//! an object stream can only be listed in a cross-reference stream.
 
 #![cfg(not(feature = "async"))]
 
 use lopdf::xref::XrefType;
-use lopdf::{Document, Object, SaveOptions, Stream, dictionary};
+use lopdf::{Document, LoadOptions, Object, SaveOptions, Stream, dictionary};
 
 /// A one page document written with a classic cross-reference table, as a document
 /// loaded from a pre-1.5 file would be.
@@ -99,6 +100,36 @@ fn cross_reference_table_is_kept_when_xref_streams_are_not_requested() {
         buffer.starts_with(b"%PDF-1.4"),
         "the version should be left alone when no 1.5 feature is used"
     );
+}
+
+/// In a cross-reference table the objects in object streams would be free entries, so the file
+/// would have no catalog.
+#[test]
+fn object_streams_bring_a_cross_reference_stream() {
+    let mut doc = sample_document();
+
+    let options = SaveOptions::builder()
+        .use_object_streams(true)
+        .use_xref_streams(false)
+        .build();
+    let mut buffer = Vec::new();
+    doc.save_with_options(&mut buffer, options).unwrap();
+
+    assert!(
+        contains(&buffer, b"/ObjStm"),
+        "object streams were requested and should be written"
+    );
+
+    // Strict loading reads the cross-reference data as it is written.
+    let strict = LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    let reloaded = Document::load_mem_with_options(&buffer, strict).unwrap();
+    assert_eq!(reloaded.get_pages().len(), 1, "the saved document should still load");
+    for (id, object) in &doc.objects {
+        assert_eq!(reloaded.get_object(*id).unwrap(), object, "object {id:?}");
+    }
 }
 
 #[test]
