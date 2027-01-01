@@ -788,4 +788,24 @@ mod tests {
         assert_eq!(actual, [("Dangling", 1), ("Number", 1), ("After", 1)]);
         assert!(toc.errors.is_empty());
     }
+
+    #[test]
+    fn document_without_outline_returns_no_outline() {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+
+        assert!(matches!(doc.get_toc(), Err(crate::Error::NoOutline)));
+        assert!(
+            doc.get_outlines(None, None, &mut indexmap::IndexMap::new())
+                .unwrap()
+                .is_none()
+        );
+    }
 }
