@@ -85,6 +85,24 @@ fn legacy_cjk_cmap_charset(name: &[u8]) -> Option<&'static encoding_rs::Encoding
     }
 }
 
+/// Whether the codes of a predefined CMap are those of JIS X 0208 (ISO 32000-1, Table 118): two
+/// bytes, which EUC-JP writes with the high bit set. TeX uses these CMaps for Japanese fonts.
+fn is_jis_cmap(name: &[u8]) -> bool {
+    matches!(name, b"H" | b"V")
+}
+
+/// Encode text in JIS X 0208 codes, skipping characters it cannot represent.
+fn encode_jis_cmap_text(text: &str, out: &mut Vec<u8>) {
+    let mut buffer = [0u8; 4];
+    for ch in text.chars() {
+        // EUC-JP also has ASCII, in one byte, and half-width katakana, after a byte of 0x8E.
+        match *encoding_rs::EUC_JP.encode(ch.encode_utf8(&mut buffer)).0 {
+            [first, second] if first >= 0xA1 => out.extend([first & 0x7F, second & 0x7F]),
+            _ => log::warn!("Skipping character {ch:?} not in JIS X 0208"),
+        }
+    }
+}
+
 /// Encode text in the decoding charset, skipping characters it cannot represent.
 fn encode_legacy_cjk_cmap_text(charset: &'static encoding_rs::Encoding, text: &str, out: &mut Vec<u8>) {
     use encoding_rs::EncoderResult;
@@ -180,6 +198,11 @@ impl Encoding<'_> {
                 bytes_to_string(&WIN_ANSI_ENCODING, bytes, out)?;
                 Ok(())
             }
+            Self::SimpleEncoding(name) if is_jis_cmap(name) => {
+                let bytes: Vec<u8> = bytes.iter().map(|byte| byte | 0x80).collect();
+                out.push_str(encoding_rs::EUC_JP.decode_without_bom_handling(&bytes).0.as_ref());
+                Ok(())
+            }
             Self::SimpleEncoding(name) => match legacy_cjk_cmap_charset(name) {
                 Some(charset) => {
                     out.push_str(charset.decode_without_bom_handling(bytes).0.as_ref());
@@ -239,6 +262,7 @@ impl Encoding<'_> {
                     }
                 }
             }
+            Self::SimpleEncoding(name) if is_jis_cmap(name) => encode_jis_cmap_text(text, out),
             Self::SimpleEncoding(name) => {
                 if let Some(charset) = legacy_cjk_cmap_charset(name) {
                     encode_legacy_cjk_cmap_text(charset, text, out);
@@ -332,7 +356,7 @@ mod tests {
 
     #[test]
     fn legacy_cjk_predefined_cmaps_decode_with_their_charset() {
-        let cases: [(&[u8], &[u8], &str); 8] = [
+        let cases: [(&[u8], &[u8], &str); 10] = [
             (b"KSCms-UHC-H", &[0xC7, 0xD1, 0xB1, 0xDB, 0x41], "한글A"),
             (b"KSC-EUC-V", &[0xB0, 0xA1], "가"),
             (b"90ms-RKSJ-H", &[0x82, 0xA0, 0x41], "あA"),
@@ -341,6 +365,8 @@ mod tests {
             (b"GBK2K-H", &[0xD6, 0xD0], "中"),
             (b"B5pc-H", &[0xA4, 0xA4, 0xA4, 0xE5], "中文"),
             (b"ETen-B5-V", &[0xA4, 0xA4], "中"),
+            (b"H", &[0x46, 0x7C, 0x4B, 0x5C, 0x24, 0x4E, 0x21, 0x23], "日本の。"),
+            (b"V", &[0x25, 0x46, 0x23, 0x41], "テＡ"),
         ];
         for (name, bytes, expected) in cases {
             let encoding = Encoding::SimpleEncoding(name);
@@ -360,12 +386,16 @@ mod tests {
         let encoding = Encoding::SimpleEncoding(b"KSCms-UHC-H");
         let bytes = encoding.string_to_bytes("한😀글");
         assert_eq!(encoding.bytes_to_string(&bytes).unwrap(), "한글");
+
+        // JIS X 0208 has neither ASCII nor half-width katakana.
+        let bytes = Encoding::SimpleEncoding(b"H").string_to_bytes("日a😀ｱ本");
+        assert_eq!(bytes, [0x46, 0x7C, 0x4B, 0x5C]);
     }
 
     #[test]
     fn other_non_unicode_predefined_cmaps_are_still_unsupported() {
-        // CNS-EUC (EUC-TW) and the ISO-2022 style `H`/`V` CMaps have no decoder here.
-        for name in [b"CNS-EUC-H".as_slice(), b"H", b"V"] {
+        // The CNS-EUC (EUC-TW) CMaps have no decoder here.
+        for name in [b"CNS-EUC-H".as_slice(), b"CNS-EUC-V"] {
             let decoded = Encoding::SimpleEncoding(name).bytes_to_string(&[0x30, 0x22]);
             assert!(
                 matches!(decoded, Err(Error::CharacterEncoding)),
