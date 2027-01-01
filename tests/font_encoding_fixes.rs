@@ -58,6 +58,37 @@ fn surrogate_uni_name_does_not_swallow_character() {
 }
 
 #[test]
+fn symbol_fonts_are_read_with_their_own_encoding() {
+    let text = |font: &str, encoding: Option<Object>, content: &[u8]| {
+        let mut dict = dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => font };
+        if let Some(encoding) = encoding {
+            dict.set("Encoding", encoding);
+        }
+        let doc = document_with_font(dict, content);
+        doc.extract_text(&[1]).unwrap().trim().to_string()
+    };
+    let greek = b"BT /F1 12 Tf <616244B7A9A0> Tj ET";
+    let marks = b"BT /F1 12 Tf <33346C6EAC80D5FE> Tj ET";
+
+    assert_eq!(text("Symbol", None, greek), "αβ∆•♥€");
+    assert_eq!(text("ABCDEF+SymbolMT,Bold", None, greek), "αβ∆•♥€");
+    assert_eq!(text("ZapfDingbats", None, marks), "✓✔●■①❨→➾");
+
+    // Neither font has Latin letters, so an encoding of them doesn't apply.
+    assert_eq!(text("Symbol", Some("WinAnsiEncoding".into()), greek), "αβ∆•♥€");
+    // The codes that `/Differences` leaves out are those of the font.
+    let differences = dictionary! { "Differences" => vec![98.into(), "gamma".into()] };
+    assert_eq!(
+        text("Symbol", Some(differences.into()), b"BT /F1 12 Tf (abc) Tj ET"),
+        "αγχ"
+    );
+
+    // Other fonts read as before.
+    assert_eq!(text("Helvetica", None, b"BT /F1 12 Tf (ab) Tj ET"), "ab");
+    assert_eq!(text("SymbolicSans", None, b"BT /F1 12 Tf (ab) Tj ET"), "ab");
+}
+
+#[test]
 fn legacy_cjk_predefined_font_replace_text_uses_matching_encoding() {
     let mut doc = document_with_font(
         dictionary! {

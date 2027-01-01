@@ -7,7 +7,7 @@ pub struct Glyph(u16);
 impl Glyph {
     /// Construct a glyph from a UTF-16 code unit.
     #[inline]
-    pub fn from_utf16_code_unit(c: u16) -> Self {
+    pub const fn from_utf16_code_unit(c: u16) -> Self {
         Self(c)
     }
 
@@ -2609,12 +2609,12 @@ glyphs! {
     0x2641 = [earth];
     0x2642 = [male, mars];
     0x2660 = [spade, spadesuitblack];
-    0x2661 = [heart, heartsuitwhite];
-    0x2662 = [diamond, diamondsuitwhite];
+    0x2661 = [heartsuitwhite];
+    0x2662 = [diamondsuitwhite];
     0x2663 = [club, clubsuitblack];
     0x2664 = [spadesuitwhite];
-    0x2665 = [heart2, heartsuitblack];
-    0x2666 = [diamond2];
+    0x2665 = [heart, heart2, heartsuitblack];
+    0x2666 = [diamond, diamond2];
     0x2667 = [clubsuitwhite];
     0x2668 = [hotsprings];
     0x2669 = [quarternote];
