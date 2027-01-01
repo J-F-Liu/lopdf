@@ -1161,14 +1161,14 @@ impl Stream {
                     continue;
                 }
 
-                if ch.is_ascii_whitespace() {
+                if crate::parser::is_whitespace(ch) {
                     continue;
                 }
 
                 if ch == b'~' {
                     // The end-of-data marker is `~>`, with whitespace allowed
                     // between its two characters as in inline images.
-                    while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    while chars.peek().is_some_and(|&&c| crate::parser::is_whitespace(c)) {
                         chars.next();
                     }
                     if chars.next() != Some(&b'>') {
@@ -1226,7 +1226,7 @@ impl Stream {
     }
 
     /// ASCIIHexDecode (PDF 32000-1:2008, 7.4.2): each byte is two hexadecimal
-    /// digits, ASCII whitespace is ignored, and `>` ends the data. A final odd
+    /// digits, white space (NUL included) is ignored, and `>` ends the data. A final odd
     /// digit is treated as if followed by `0`; any other non-hex byte is an error.
     fn decode_ascii_hex_layer(input: &[u8], limit: Option<usize>) -> FilterResult {
         decode_layer(0, |output| {
@@ -1236,7 +1236,7 @@ impl Stream {
                 if ch == b'>' {
                     break;
                 }
-                if ch.is_ascii_whitespace() {
+                if crate::parser::is_whitespace(ch) {
                     continue;
                 }
                 let nibble = (ch as char)
