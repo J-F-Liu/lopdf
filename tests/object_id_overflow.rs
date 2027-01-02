@@ -137,7 +137,8 @@ fn saving_fails_when_an_object_or_xref_stream_has_no_number_left() {
 
 #[test]
 fn a_table_trailer_counts_the_last_object_number() {
-    let mut doc = document_with_max_id(u32::MAX);
+    let mut doc = document_with_max_id(u32::MAX - 1);
+    doc.add_object(dictionary! {});
     doc.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
     let mut buffer = Vec::new();
     doc.save_to(&mut buffer).unwrap();

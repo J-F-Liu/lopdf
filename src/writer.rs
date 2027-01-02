@@ -128,15 +128,14 @@ impl Document {
             xref.merge(entries);
         }
 
+        // The object with the highest number may be gone, such as the `/Encrypt` dictionary of a
+        // decrypted document, and `/Size` has to follow the highest number the table lists.
+        let last_id = match xref_type {
+            XrefType::CrossReferenceTable => xref.max_id(),
+            XrefType::CrossReferenceStream => self.max_id,
+        };
         let xref_start = target.bytes_written;
-        Self::write_xref_and_trailer(
-            &mut target,
-            &mut xref,
-            xref_start,
-            self.trailer.clone(),
-            self.max_id,
-            style,
-        )
+        Self::write_xref_and_trailer(&mut target, &mut xref, xref_start, self.trailer.clone(), last_id, style)
     }
 
     /// Write the `%PDF-x.y` line and, unless the output is to be ASCII, the binary mark.
