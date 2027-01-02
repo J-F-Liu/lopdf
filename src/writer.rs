@@ -44,8 +44,8 @@ impl Document {
         }
         let style = Style::new(&options);
 
-        // Xref streams and object streams are independent; select the requested type here so it
-        // applies to whichever path writes the body. Both arrived in PDF 1.5, so bump the version.
+        // Xref streams do not need object streams; select the requested type here so it applies
+        // to whichever path writes the body. They arrived in PDF 1.5, so bump the version.
         if options.use_xref_streams {
             self.reference_table.cross_reference_type = XrefType::CrossReferenceStream;
 
@@ -207,7 +207,9 @@ impl Document {
             bytes_written: 0,
         };
 
-        let mut xref = Xref::new(self.max_id.saturating_add(1), self.reference_table.cross_reference_type);
+        // Only a cross-reference stream can say where an object in an object stream is. In a table
+        // it would be a free entry, and a reader would not find the object.
+        let mut xref = Xref::new(self.max_id.saturating_add(1), XrefType::CrossReferenceStream);
         self.write_header(&mut target, style)?;
 
         // Group the objects that go into object streams, borrowed: a stream is serialized from the
