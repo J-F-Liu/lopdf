@@ -869,9 +869,9 @@ impl Iterator for ContentOperations<'_> {
             }
         }
         let len = self.input.len();
-        let searches = Cell::new(self.searches);
+        let searches = Cell::new(std::mem::take(&mut self.searches));
         let result = operation(self.input, &searches);
-        self.searches = searches.get();
+        self.searches = searches.into_inner();
         match result {
             // `many0` fails when its parser succeeds without consuming input.
             Ok((input, _)) if input.len() == len => self.fail(),

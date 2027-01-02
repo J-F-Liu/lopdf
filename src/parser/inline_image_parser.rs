@@ -13,14 +13,23 @@ use nom::combinator::{map, opt};
 use nom::error::{ErrorKind, ParseError};
 use nom::sequence::{pair, preceded};
 use std::cell::Cell;
+use std::collections::HashMap;
 
 /// The end-of-data markers last searched for in one content stream, so that images without a
 /// marker of their own don't each search the rest of the stream.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct EodSearches {
     ascii_hex: EodSearch,
     ascii85: EodSearch,
+    run_length: RunLengthWalks,
 }
+
+/// Where earlier RunLengthDecode walks passed, and where they ended. Positions are counted
+/// from the end of the stream, and the end is `None` without an end-of-data marker.
+type RunLengthWalks = HashMap<usize, Option<usize>>;
+
+/// A walk records one position in this many, so a later walk which joins it stops soon.
+const RUN_LENGTH_SAMPLE: usize = 64;
 
 /// Positions are counted from the end of the stream.
 #[derive(Clone, Copy, Default)]
@@ -135,7 +144,7 @@ fn data_length(input: ParserInput, dict: &Dictionary, searches: &Cell<EodSearche
             b"ASCII85Decode" | b"A85" => ascii85_length(input, searches),
             b"LZWDecode" | b"LZW" => lzw_length(input, decode_parms(0)),
             b"FlateDecode" | b"Fl" => flate_length(input),
-            b"RunLengthDecode" | b"RL" => run_length_decode_length(input),
+            b"RunLengthDecode" | b"RL" => run_length_length(input, searches),
             b"DCTDecode" | b"DCT" => dct_length(input),
             b"CCITTFaxDecode" | b"CCF" => {
                 return Err(Error::Unimplemented(
@@ -243,7 +252,7 @@ fn unfiltered_length(dict: &Dictionary) -> Result<usize> {
 
 // ASCII Hex Decode Filter ISO 32000-1 7.4.2 with EOD '>'
 fn ascii_hex_length(input: &[u8], searches: &Cell<EodSearches>) -> Result<usize> {
-    let mut all = searches.get();
+    let mut all = searches.take();
     let length = marker_length(input, &mut all.ascii_hex, b'>', |_| Some(0));
     searches.set(all);
     length
@@ -252,7 +261,7 @@ fn ascii_hex_length(input: &[u8], searches: &Cell<EodSearches>) -> Result<usize>
 
 // ASCII85 Decode Filter ISO 32000-1, 7.4.3 with EOD '~>'. White-space characters are ignored.
 fn ascii85_length(input: &[u8], searches: &Cell<EodSearches>) -> Result<usize> {
-    let mut all = searches.get();
+    let mut all = searches.take();
     let length = marker_length(input, &mut all.ascii85, b'~', |rest| {
         let space = rest.iter().take_while(|&&c| is_whitespace(c)).count();
         (rest.get(space) == Some(&b'>')).then_some(space + 1)
@@ -370,32 +379,40 @@ fn flate_length(data: &[u8]) -> Result<usize> {
 }
 
 /// RunLengthDecode Filter ISO 32000-1 7.4.5
-fn run_length_decode_length(input: &[u8]) -> Result<usize> {
+fn run_length_length(input: &[u8], searches: &Cell<EodSearches>) -> Result<usize> {
+    let mut all = searches.take();
+    let length = run_length_walk(input, &mut all.run_length);
+    searches.set(all);
+    length.ok_or_else(|| Error::InvalidInlineImage(String::from("Run length inline image data could not be resolved")))
+}
+
+/// Length of `input` up to the end of the 128 byte which ends the data.
+fn run_length_walk(input: &[u8], walks: &mut RunLengthWalks) -> Option<usize> {
     let mut i = 0usize;
-    loop {
-        let length = *input.get(i).ok_or_else(|| {
-            Error::InvalidInlineImage(String::from(
-                "Run length decode input entry not found in inline image data",
-            ))
-        })?;
-        i += 1;
-        match length {
-            0..=127 => {
-                i = i.checked_add(usize::from(length) + 1).ok_or_else(|| {
-                    Error::InvalidInlineImage(String::from(
-                        "Run length decode inline image data could not be resolved",
-                    ))
-                })?
-            }
-            128 => return Ok(i),
-            _ => i += 1,
+    let mut steps = 0usize;
+    let mut passed = Vec::new();
+    // Where the marker ends, counted from the end of the stream.
+    let end = loop {
+        let position = input.len().checked_sub(i)?;
+        if let Some(&end) = walks.get(&position) {
+            break end;
+        }
+        if steps.is_multiple_of(RUN_LENGTH_SAMPLE) {
+            passed.push(position);
+        }
+        steps += 1;
+        match input.get(i) {
+            None => break None,
+            Some(128) => break Some(position - 1),
+            Some(&length @ 0..=127) => i += usize::from(length) + 2,
+            Some(_) => i += 2,
         }
         if i > input.len() {
-            return Err(Error::InvalidInlineImage(String::from(
-                "Run length decode inline image data could not be resolved",
-            )));
+            break None;
         }
-    }
+    };
+    walks.extend(passed.into_iter().map(|position| (position, end)));
+    end.map(|end| input.len() - end)
 }
 
 /// DCTDecode Filter ISO 32000-1 7.4.8
@@ -759,6 +776,34 @@ EI";
                 .map(|operation| operation.operands[0].as_stream().unwrap().content.as_slice())
                 .collect();
             assert_eq!(data, expected);
+        }
+    }
+
+    #[test]
+    fn run_length_walks_shared_between_images_match_separate_walks() {
+        fn walk_alone(input: &[u8]) -> Option<usize> {
+            run_length_walk(input, &mut RunLengthWalks::new())
+        }
+        // A pseudo-random stream with rare end-of-data markers, and one without any.
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        };
+        for marker_every in [0, 700] {
+            let mut stream: Vec<u8> = (0..4000)
+                .map(|_| random())
+                .map(|b| if b == 128 { 129 } else { b })
+                .collect();
+            if marker_every > 0 {
+                stream.iter_mut().step_by(marker_every).for_each(|b| *b = 128);
+            }
+            // Every start, forward, as images follow each other in a content stream.
+            let mut walks = RunLengthWalks::new();
+            for start in 0..=stream.len() {
+                let input = &stream[start..];
+                assert_eq!(run_length_walk(input, &mut walks), walk_alone(input), "start {start}");
+            }
         }
     }
 }
