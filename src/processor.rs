@@ -1,6 +1,6 @@
 use crate::Result;
 use crate::{Dictionary, Document, Error, Object, ObjectId, text_string};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 
@@ -56,9 +56,17 @@ impl Document {
                 .as_dict()
                 .and_then(|dict| dict.get(b"Parent"))
                 .and_then(Object::as_reference);
-            while let Ok(page_tree_id) = page_tree_ref {
+            // The parents of a malformed page tree can form a cycle.
+            let mut visited = HashSet::new();
+            while let Ok(page_tree_id) = page_tree_ref
+                && visited.insert(page_tree_id)
+            {
+                let count = self
+                    .get_dictionary(page_tree_id)
+                    .and_then(|page_tree| page_tree.get_deref(b"Count", self))
+                    .and_then(Object::as_i64);
                 if let Some(page_tree) = self.objects.get_mut(&page_tree_id).and_then(|pt| pt.as_dict_mut().ok()) {
-                    if let Ok(count) = page_tree.get(b"Count").and_then(Object::as_i64) {
+                    if let Ok(count) = count {
                         page_tree.set("Count", count - 1);
                     }
                     page_tree_ref = page_tree.get(b"Parent").and_then(Object::as_reference);
