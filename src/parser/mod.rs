@@ -364,10 +364,30 @@ fn _dictionary(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResul
 fn inner_dictionary(depth: usize, budget: Budget) -> impl Fn(ParserInput) -> NomResult<Dictionary> {
     move |input| {
         fold_many0(
-            pair(terminated(name, space), _direct_object(depth, budget)),
+            alt((
+                map(
+                    pair(terminated(name, space), _direct_object(depth, budget)),
+                    |(key, value)| {
+                        let mut dict = Dictionary::new();
+                        dict.set(key, value);
+                        dict
+                    },
+                ),
+                map(
+                    verify(_direct_object(depth, budget), |object| {
+                        matches!(object, Object::Dictionary(_))
+                    }),
+                    |object| match object {
+                        Object::Dictionary(dict) => dict,
+                        _ => unreachable!(),
+                    },
+                ),
+            )),
             Dictionary::new,
-            |mut dict, (key, value)| {
-                dict.set(key, value);
+            |mut dict, entries| {
+                for (key, value) in entries {
+                    dict.set(key, value);
+                }
                 dict
             },
         )
